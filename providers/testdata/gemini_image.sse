@@ -1,0 +1,21 @@
+event: interaction.created
+data: {"interaction":{"id":"int_2","status":"in_progress","object":"interaction","model":"gemini-3-pro-image"},"event_type":"interaction.created"}
+
+event: step.start
+data: {"index":0,"step":{"type":"model_output"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":0,"delta":{"type":"text","text":"Here is your sticker."},"event_type":"step.delta"}
+
+event: step.delta
+data: {"index":0,"delta":{"type":"image","mime_type":"image/jpeg","data":"/9j/4AAQSkZJRg=="},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":0,"event_type":"step.stop"}
+
+event: interaction.completed
+data: {"interaction":{"id":"int_2","status":"completed","usage":{"total_input_tokens":10,"total_output_tokens":1290,"total_tokens":1300}},"event_type":"interaction.completed"}
+
+event: done
+data: [DONE]
+

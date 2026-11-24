@@ -90,8 +90,12 @@ func buildThinkingConfig(budget models.ThinkBudget, level models.ThinkingLevel) 
 			config.ThinkingLevel = genai.ThinkingLevelMedium
 		case models.LowThinkingLevel:
 			config.ThinkingLevel = genai.ThinkingLevelLow
+		case models.MinimalThinkingLevel:
+			config.ThinkingLevel = genai.ThinkingLevelMinimal
+		case models.XHighThinkingLevel:
+			// genai has no constant for xhigh yet.
+			config.ThinkingLevel = genai.ThinkingLevel("XHIGH")
 		default:
-			// For any other values (minimal), convert to uppercase
 			config.ThinkingLevel = genai.ThinkingLevel(strings.ToUpper(string(level)))
 		}
 		return config

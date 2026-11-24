@@ -1,0 +1,9 @@
+event: step.start
+data: {"index":0,"step":{"type":"model_output"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":0,"delta":{"type":"text","text":"Partial"},"event_type":"step.delta"}
+
+event: error
+data: {"error":{"message":"The request timed out.","code":"gateway_timeout"},"event_type":"error"}
+
