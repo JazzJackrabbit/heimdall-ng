@@ -25,15 +25,15 @@ const (
 // its own subset, listed by its ReasoningEfforts method. A level a model does
 // not list runs at its next listed level up, and "none" on a model that does
 // not list it is rejected with a 400.
-type AIAndReasoningEffort string
+type AIAndReasoningEffort = ReasoningEffort
 
 const (
-	AIAndReasoningNone   AIAndReasoningEffort = "none"
-	AIAndReasoningLow    AIAndReasoningEffort = "low"
-	AIAndReasoningMedium AIAndReasoningEffort = "medium"
-	AIAndReasoningHigh   AIAndReasoningEffort = "high"
-	AIAndReasoningXHigh  AIAndReasoningEffort = "xhigh"
-	AIAndReasoningMax    AIAndReasoningEffort = "max"
+	AIAndReasoningNone   = ReasoningNone
+	AIAndReasoningLow    = ReasoningLow
+	AIAndReasoningMedium = ReasoningMedium
+	AIAndReasoningHigh   = ReasoningHigh
+	AIAndReasoningXHigh  = ReasoningXHigh
+	AIAndReasoningMax    = ReasoningMax
 )
 
 // AIAndImagePayload is an image for a vision model: a public https URL or a

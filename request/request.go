@@ -32,9 +32,19 @@ type Completion struct {
 	UserMessage   string
 	History       []Message
 	Fallback      []models.Model
-	Temperature   float32
-	TopP          float32
-	Tags          map[string]string `json:"tags"`
+	// Temperature and TopP are sent only to models that still accept sampling
+	// parameters. Anthropic, Gemini and OpenAI reasoning models ignore them.
+	Temperature float32
+	TopP        float32
+	// IncludeThoughts asks the provider for readable reasoning text, returned
+	// in response.Completion.Thoughts. Providers that return reasoning text by
+	// default (ai&, OpenRouter) do so regardless.
+	IncludeThoughts bool
+	// CachePrompt marks the request for prompt caching on providers where
+	// caching is opt-in (Anthropic). Providers that cache automatically
+	// ignore it.
+	CachePrompt bool
+	Tags        map[string]string `json:"tags"`
 }
 
 type Message struct {
