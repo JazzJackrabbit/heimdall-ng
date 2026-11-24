@@ -1,0 +1,6 @@
+event: response.refusal.delta
+data: {"type":"response.refusal.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"I can't help with that."}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_3","status":"completed","usage":{"input_tokens":10,"output_tokens":7,"total_tokens":17}}}
+

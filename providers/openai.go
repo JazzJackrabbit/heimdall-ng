@@ -1,12 +1,9 @@
 package providers
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +29,10 @@ func GetOpenAIBaseURL() string {
 func SetOpenAIBaseURL(url string) {
 	openAIBaseURL = url
 }
+
+// The Chat Completions wire types below are shared by the OpenAI-compatible
+// providers (OpenRouter, ai&, Perplexity). OpenAI and Grok use the Responses
+// API in responses.go.
 
 type requestMessage struct {
 	Role    string `json:"role"`
@@ -116,126 +117,97 @@ func (oa Openai) doRequest(
 	chunkHandler func(chunk string) error,
 	key string,
 ) (response.Completion, int, error) {
-	model := req.Model.GetName()
-
-	openaiRequest := openAIRequest{
-		Model:         model,
-		Stream:        true,
-		StreamOptions: streamOptions{IncludeUsage: true},
-		Temperature:   1.0,
-	}
-
-	request, err := prepareModelRequest(
-		openaiRequest,
-		req.Model,
-		req.SystemMessage,
-		req.UserMessage,
-		req.History,
+	return doResponsesRequest(
+		ctx,
+		client,
+		"openai",
+		openAIBaseURL,
+		key,
+		openAIResponsesCall(req),
+		req.Model.GetName(),
+		chunkHandler,
 	)
-	if err != nil {
-		return response.Completion{}, 0, err
+}
+
+// openAIResponsesCall maps a request for an OpenAI text model onto a
+// Responses API call. Reasoning settings apply only to reasoning models, an
+// effort the model does not list is dropped, and temperature and top_p are
+// sent only when the model accepts them at the effort it will run at.
+func openAIResponsesCall(req request.Completion) responsesCall {
+	call := responsesCall{
+		Model:   req.Model.GetName(),
+		System:  req.SystemMessage,
+		History: req.History,
+		User:    req.UserMessage,
 	}
 
-	body, err := json.Marshal(request)
-	if err != nil {
-		return response.Completion{}, 0, err
+	m, ok := req.Model.(models.OpenAIModel)
+	if !ok {
+		return call
+	}
+	params := m.GetOpenAIParams()
+
+	call.Schema = params.StructuredOutput
+	call.Files = params.PdfFile
+	call.Verbosity = string(params.Verbosity)
+	call.MaxOutputTokens = params.MaxOutputTokens
+	for _, img := range params.ImageFile {
+		call.Images = append(call.Images, responsesImage{URL: img.Url, Detail: img.Detail})
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, "POST",
-		fmt.Sprintf("%s/chat/completions", openAIBaseURL),
-		bytes.NewReader(body))
-	if err != nil {
-		return response.Completion{}, 0, fmt.Errorf(
-			"create request: %w",
-			err,
-		)
+	effective := models.ReasoningEffort("")
+	if rm, isReasoning := req.Model.(models.ReasoningModel); isReasoning {
+		effort := supportedEffort(rm, params.ReasoningEffort)
+		call.Effort = effort
+		effective = effort
+		if effective == "" {
+			effective = rm.DefaultReasoningEffort()
+		}
+		call.Summary = req.IncludeThoughts && effective != models.ReasoningNone
 	}
 
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+key)
-
-	resp, err := client.Do(httpReq) //nolint:gosec // URL is a known API endpoint
-	if err != nil {
-		return response.Completion{}, 0, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return response.Completion{}, resp.StatusCode, errors.New(
-			"received non-200 status code",
-		)
+	if m.AcceptsSampling(effective) {
+		call.Temperature = req.Temperature
+		call.TopP = req.TopP
 	}
 
-	reader := bufio.NewReader(resp.Body)
-	var fullContent strings.Builder
-	var usage response.Usage
-	var rawEvents []json.RawMessage
-	chunks := 0
-	now := time.Now()
+	return call
+}
 
-	for {
-		if chunks == 0 && time.Since(now).Seconds() > 3.0 {
-			return response.Completion{}, 0, context.Canceled
-		}
-		line, err := reader.ReadString('\n')
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return response.Completion{}, 0, fmt.Errorf(
-				"read line: %w",
-				err,
-			)
-		}
-
-		line = strings.TrimPrefix(line, "data: ")
-		line = strings.TrimSpace(line)
-		if line == "" || line == "[DONE]" {
-			continue
-		}
-
-		var chunk openAIChunk
-		if err := json.Unmarshal([]byte(line), &chunk); err != nil {
-			return response.Completion{}, 0, fmt.Errorf(
-				"unmarshal chunk: %w",
-				err,
-			)
-		}
-
-		rawEvents = append(rawEvents, json.RawMessage(line))
-
-		if len(chunk.Choices) > 0 {
-			fullContent.WriteString(chunk.Choices[0].Delta.Content)
-
-			if chunkHandler != nil {
-				if err := chunkHandler(chunk.Choices[0].Delta.Content); err != nil {
-					return response.Completion{}, 0, err
-				}
-			}
-		}
-
-		chunks++
-		if chunk.Usage.TotalTokens != 0 {
-			usage = response.Usage{
-				PromptTokens:     chunk.Usage.PromptTokens,
-				CompletionTokens: chunk.Usage.CompletionTokens,
-				TotalTokens:      chunk.Usage.TotalTokens,
-			}
-		}
+// supportedEffort returns effort when the model lists it and "" otherwise, so
+// an unsupported level falls back to the model's default instead of a 400.
+func supportedEffort(m models.ReasoningModel, effort models.ReasoningEffort) models.ReasoningEffort {
+	if effort == "" || !models.AcceptsReasoningEffort(m, effort) {
+		return ""
 	}
+	return effort
+}
 
-	rawResp, err := json.Marshal(rawEvents)
-	if err != nil {
-		return response.Completion{}, 0, fmt.Errorf("marshal raw response events: %w", err)
+// logUnsupportedEffort records in the request log that a reasoning effort was
+// dropped because the model does not accept it.
+func logUnsupportedEffort(reqLog *response.Logging, m models.Model, effort models.ReasoningEffort) {
+	if reqLog == nil || effort == "" {
+		return
 	}
+	rm, ok := m.(models.ReasoningModel)
+	if !ok || models.AcceptsReasoningEffort(rm, effort) {
+		return
+	}
+	reqLog.Events = append(reqLog.Events, response.Event{
+		Timestamp: time.Now(),
+		Description: fmt.Sprintf(
+			"reasoning effort %q is not accepted by %s; using the model default",
+			effort,
+			m.GetName(),
+		),
+	})
+}
 
-	return response.Completion{
-		Content:     fullContent.String(),
-		Model:       req.Model.GetName(),
-		Usage:       usage,
-		RawRequest:  body,
-		RawResponse: rawResp,
-	}, 0, nil
+func openAIEffortOf(m models.Model) models.ReasoningEffort {
+	if om, ok := m.(models.OpenAIModel); ok {
+		return om.GetOpenAIParams().ReasoningEffort
+	}
+	return ""
 }
 
 func (oa Openai) Name() string {
@@ -308,20 +280,7 @@ func (oa Openai) tryWithBackup(
 
 			lastErr = err
 
-			backoff := min(initialBackoff*time.Duration(
-				1<<attempt,
-			), maxBackoff)
-
-			var randomBytes [8]byte
-			var jitter time.Duration
-			if _, err := rand.Read(randomBytes[:]); err != nil {
-				jitter = backoff
-			} else {
-				randFloat := float64(binary.LittleEndian.Uint64(randomBytes[:])) / (1 << 64)
-				jitter = time.Duration(float64(backoff) * (0.8 + 0.4*randFloat))
-			}
-
-			timer := time.NewTimer(jitter)
+			timer := time.NewTimer(retryDelay(err, attempt, initialBackoff, maxBackoff))
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -488,6 +447,7 @@ func (oa Openai) CompleteResponse(
 	if requestLog != nil {
 		reqLog = requestLog
 	}
+	logUnsupportedEffort(reqLog, req.Model, openAIEffortOf(req.Model))
 
 	for i, key := range oa.apiKeys {
 		reqLog.Events = append(reqLog.Events, response.Event{
@@ -575,6 +535,7 @@ func (oa Openai) StreamResponse(
 	if requestLog != nil {
 		reqLog = requestLog
 	}
+	logUnsupportedEffort(reqLog, req.Model, openAIEffortOf(req.Model))
 
 	for i, key := range oa.apiKeys {
 		reqLog.Events = append(reqLog.Events, response.Event{
@@ -933,249 +894,6 @@ func imageFileExtension(mimeType string) string {
 }
 
 var _ LLMProvider = new(Openai)
-
-func prepareModelRequest(
-	request openAIRequest,
-	requestedModel models.Model,
-	systemInst string,
-	userMsg string,
-	history []request.Message,
-) (openAIRequest, error) {
-	switch m := requestedModel.(type) {
-	case models.GPT41:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT41Mini:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT41Nano:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT4O:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT4OMini:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT5:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT5Mini:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT5Nano:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT5Chat:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT51:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT51Chat:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT51Codex: //nolint:staticcheck // backward compatibility
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT51CodexMini: //nolint:staticcheck // backward compatibility
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT52:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT53Codex:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT54:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT54Mini:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT54Nano:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT55:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT56Sol:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT56Terra:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT56Luna:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	// GPT-6 models reject temperature and top_p at the reasoning effort heimdall
-	// uses, so those fields are dropped for them.
-	case models.GPT6Astra:
-		request.Temperature, request.TopP = 0, 0
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT6Sol:
-		request.Temperature, request.TopP = 0, 0
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.GPT6Luna:
-		request.Temperature, request.TopP = 0, 0
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.O3:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.O4Mini:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.O1:
-		return prepareRequest(request, m.StructuredOutput, m.PdfFile, m.ImageFile, systemInst, userMsg, history)
-	case models.O3Mini:
-		if m.StructuredOutput != nil {
-			request.ResponseFormat = map[string]any{
-				"type":        "json_schema",
-				"json_schema": m.StructuredOutput,
-			}
-		}
-		return prepareBasicMessages(request, systemInst, userMsg, history)
-	default:
-		return prepareBasicMessages(request, systemInst, userMsg, history)
-	}
-}
-
-func prepareRequest(
-	request openAIRequest,
-	structuredOutput map[string]any,
-	pdfFile map[string]string,
-	imageFile []models.OpenaiImagePayload,
-	systemInst string,
-	userMsg string,
-	history []request.Message,
-) (openAIRequest, error) {
-	if structuredOutput != nil {
-		request.ResponseFormat = map[string]any{
-			"type":        "json_schema",
-			"json_schema": structuredOutput,
-		}
-	}
-
-	if len(pdfFile) > 0 && len(imageFile) > 0 {
-		return openAIRequest{}, errors.New(
-			"only pdf file or image file can be provided, not both",
-		)
-	}
-
-	if len(imageFile) > 0 {
-		return prepareRequestWithImage(request, imageFile, userMsg, history)
-	}
-
-	if len(pdfFile) > 0 {
-		return prepareRequestWithPdf(request, pdfFile, userMsg, history)
-	}
-
-	return prepareBasicMessages(request, systemInst, userMsg, history)
-}
-
-func prepareRequestWithImage(
-	request openAIRequest,
-	imageFiles []models.OpenaiImagePayload,
-	userMsg string,
-	history []request.Message,
-) (openAIRequest, error) {
-	reqMsgWithImage := []requestMessageWithImage{}
-
-	for _, his := range history {
-		reqMsgWithImage = append(reqMsgWithImage, requestMessageWithImage{
-			Role: his.Role,
-			Content: []any{
-				fileInputMessage{
-					Type: "text",
-					Text: his.Content,
-				},
-			},
-		})
-	}
-
-	lastIndex := 0
-	if len(reqMsgWithImage) > 0 {
-		lastIndex = len(reqMsgWithImage) - 1
-	}
-
-	if len(reqMsgWithImage) == 0 || reqMsgWithImage[lastIndex].Role != "user" {
-		reqMsgWithImage = append(reqMsgWithImage, requestMessageWithImage{
-			Role:    "user",
-			Content: []any{},
-		})
-		lastIndex = len(reqMsgWithImage) - 1
-	}
-
-	for _, img := range imageFiles {
-		detail := "auto"
-		if img.Detail != "" {
-			detail = img.Detail
-		}
-
-		ii := imageInput{
-			Type: "image_url",
-			ImageURL: imageURL{
-				URL:    img.Url,
-				Detail: detail,
-			},
-		}
-		reqMsgWithImage[lastIndex].Content = append(
-			reqMsgWithImage[lastIndex].Content,
-			ii,
-		)
-	}
-
-	reqMsgWithImage[lastIndex].Content = append(
-		reqMsgWithImage[lastIndex].Content,
-		fileInputMessage{
-			Type: "text",
-			Text: userMsg,
-		},
-	)
-
-	request.Messages = reqMsgWithImage
-	return request, nil
-}
-
-func prepareRequestWithPdf(
-	request openAIRequest,
-	pdfFiles map[string]string,
-	userMsg string,
-	history []request.Message,
-) (openAIRequest, error) {
-	reqMsgWithFile := []requestMessageWithFile{}
-
-	for _, his := range history {
-		reqMsgWithFile = append(reqMsgWithFile, requestMessageWithFile{
-			Role: his.Role,
-			Content: []any{
-				fileInputMessage{
-					Type: "text",
-					Text: his.Content,
-				},
-			},
-		})
-	}
-
-	lastIndex := 0
-	if len(reqMsgWithFile) > 0 {
-		lastIndex = len(reqMsgWithFile) - 1
-	}
-
-	if len(reqMsgWithFile) == 0 || reqMsgWithFile[lastIndex].Role != "user" {
-		reqMsgWithFile = append(reqMsgWithFile, requestMessageWithFile{
-			Role:    "user",
-			Content: []any{},
-		})
-		lastIndex = len(reqMsgWithFile) - 1
-	}
-
-	var filename string
-	var fileData string
-	for name, data := range pdfFiles {
-		filename = name
-		fileData = data
-	}
-
-	fi := fileInput{
-		Type: "file",
-		File: file{
-			Filename: filename,
-			FileData: fileData,
-		},
-	}
-	reqMsgWithFile[lastIndex].Content = append(
-		reqMsgWithFile[lastIndex].Content,
-		fi,
-	)
-
-	reqMsgWithFile[lastIndex].Content = append(
-		reqMsgWithFile[lastIndex].Content,
-		fileInputMessage{
-			Type: "text",
-			Text: userMsg,
-		},
-	)
-
-	request.Messages = reqMsgWithFile
-	return request, nil
-}
 
 func prepareBasicMessages(
 	request openAIRequest,

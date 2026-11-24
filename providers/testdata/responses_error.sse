@@ -1,0 +1,6 @@
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"Partial"}
+
+event: error
+data: {"type":"error","sequence_number":2,"code":"server_is_overloaded","message":"The server is overloaded.","param":null}
+
