@@ -13,6 +13,7 @@ import (
 
 	"github.com/JazzJackrabbit/heimdall-ng/models"
 	"github.com/JazzJackrabbit/heimdall-ng/request"
+	"github.com/JazzJackrabbit/heimdall-ng/response"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -69,6 +70,7 @@ func TestAIAndStreamingSeparatesReasoningFromContent(t *testing.T) {
 	assert.Equal(t, 10, res.Usage.PromptTokens)
 	assert.Equal(t, 9, res.Usage.CompletionTokens)
 	assert.Equal(t, 19, res.Usage.TotalTokens)
+	assert.Equal(t, response.StopReasonStop, res.StopReason)
 
 	require.Len(t, *bodies, 1)
 	sent := (*bodies)[0]
@@ -82,6 +84,26 @@ func TestAIAndStreamingSeparatesReasoningFromContent(t *testing.T) {
 	require.Len(t, messages, 2)
 	assert.Equal(t, map[string]any{"role": "system", "content": "you are a helpful assistant."}, messages[0])
 	assert.Equal(t, map[string]any{"role": "user", "content": "Say hello."}, messages[1])
+}
+
+func TestAIAndUsageDetails(t *testing.T) {
+	body := `data: {"choices":[{"index":0,"delta":{"reasoning_content":"hmm"},"finish_reason":null}]}` + "\n\n" +
+		`data: {"choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":"length"}]}` + "\n\n" +
+		`data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":40,"total_tokens":140,"prompt_tokens_details":{"cached_tokens":64},"completion_tokens_details":{"reasoning_tokens":30}}}` + "\n\n" +
+		"data: [DONE]\n\n"
+	aiandServer(t, http.StatusOK, body)
+
+	res, _ := streamAndCollect(t, NewAIAnd([]string{"test-key"}), models.AIAndKimiK3{})
+
+	assert.Equal(t, "Hi", res.Content)
+	assert.Equal(t, response.StopReasonMaxTokens, res.StopReason)
+	assert.Equal(t, response.Usage{
+		PromptTokens:      100,
+		CompletionTokens:  40,
+		TotalTokens:       140,
+		CachedInputTokens: 64,
+		ReasoningTokens:   30,
+	}, res.Usage)
 }
 
 func TestAIAndVisionRequestCarriesImagesPdfsAndSchema(t *testing.T) {

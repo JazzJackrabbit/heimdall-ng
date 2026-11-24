@@ -22,15 +22,15 @@ import (
 var aiandBaseURL = "https://api.aiand.com/v1"
 
 type aiandRequest struct {
-	Model               string         `json:"model"`
-	Messages            any            `json:"messages"`
-	Stream              bool           `json:"stream"`
-	StreamOptions       streamOptions  `json:"stream_options"`
-	Temperature         float32        `json:"temperature,omitempty"`
-	TopP                float32        `json:"top_p,omitempty"`
-	MaxCompletionTokens int            `json:"max_completion_tokens,omitempty"`
-	ReasoningEffort     string         `json:"reasoning_effort,omitempty"`
-	ResponseFormat      map[string]any `json:"response_format,omitempty"`
+	Model               string              `json:"model"`
+	Messages            any                 `json:"messages"`
+	Stream              bool                `json:"stream"`
+	StreamOptions       compatStreamOptions `json:"stream_options"`
+	Temperature         float32             `json:"temperature,omitempty"`
+	TopP                float32             `json:"top_p,omitempty"`
+	MaxCompletionTokens int                 `json:"max_completion_tokens,omitempty"`
+	ReasoningEffort     string              `json:"reasoning_effort,omitempty"`
+	ResponseFormat      map[string]any      `json:"response_format,omitempty"`
 }
 
 // aiandChunk is one streamed chat completion event. Reasoning models send
@@ -44,11 +44,7 @@ type aiandChunk struct {
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage"`
+	Usage *compatUsage `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
@@ -109,7 +105,7 @@ func (a AIAnd) doRequest(
 	aiandReq := aiandRequest{
 		Model:               model.GetName(),
 		Stream:              true,
-		StreamOptions:       streamOptions{IncludeUsage: true},
+		StreamOptions:       compatStreamOptions{IncludeUsage: true},
 		Temperature:         req.Temperature,
 		TopP:                req.TopP,
 		MaxCompletionTokens: params.MaxOutputTokens,
@@ -203,12 +199,8 @@ func (a AIAnd) doRequest(
 				}
 			}
 
-			if chunk.Usage.TotalTokens != 0 {
-				usage = response.Usage{
-					PromptTokens:     chunk.Usage.PromptTokens,
-					CompletionTokens: chunk.Usage.CompletionTokens,
-					TotalTokens:      chunk.Usage.TotalTokens,
-				}
+			if chunk.Usage != nil && chunk.Usage.TotalTokens != 0 {
+				usage = chunk.Usage.toUsage()
 			}
 		}
 
@@ -235,6 +227,7 @@ func (a AIAnd) doRequest(
 		Thoughts:    thoughts.String(),
 		Model:       model.GetName(),
 		Usage:       usage,
+		StopReason:  compatStopReason(finishReason),
 		RawRequest:  body,
 		RawResponse: rawResp,
 	}, 0, nil
