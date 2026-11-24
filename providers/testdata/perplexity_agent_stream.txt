@@ -1,0 +1,18 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"in_progress","output":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":1,"output_index":0,"item":{"type":"search_results","queries":["tokyo weather"],"results":[{"id":1,"url":"https://example.com/a","title":"Source A","snippet":"..."},{"id":2,"url":"https://example.com/b","title":"Source B","snippet":"..."}]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":2,"item_id":"msg_1","output_index":1,"content_index":0,"delta":"Sunny "}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":3,"item_id":"msg_1","output_index":1,"content_index":0,"delta":"today [1]."}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":4,"output_index":1,"item":{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Sunny today [1].","annotations":[{"type":"url_citation","start_index":13,"end_index":16,"url":"https://example.com/a","title":"Source A"},{"type":"url_citation","start_index":13,"end_index":16,"url":"https://example.com/c","title":"Source C"}],"logprobs":[]}]}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":5,"response":{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":120,"output_tokens":40,"total_tokens":160,"input_tokens_details":{"cache_read_input_tokens":64,"cache_creation_input_tokens":8},"output_tokens_details":{"reasoning_tokens":12},"cost":{"currency":"USD","input_cost":0.00003,"output_cost":0.0001,"total_cost":0.00513}}}}
+

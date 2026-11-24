@@ -2,8 +2,18 @@ package models
 
 const PerplexityProvider = "perplexity"
 
+// The Sonar types run on Perplexity's Agent API. Sonar calls the
+// perplexity/sonar model with the web_search tool. SonarPro and
+// SonarReasoningPro select the "fast" and "low" effort presets, which
+// Perplexity names as their replacements and which search the web by default.
+// The preset sets the reasoning level, so these types take no reasoning field.
+
+// SonarReasoningPro runs as the Agent API "low" effort preset.
 type SonarReasoningPro struct {
 	StructuredOutput map[string]any
+	// MaxOutputTokens caps the answer, reasoning included. Perplexity allows
+	// up to 128,000 per generation when it is unset.
+	MaxOutputTokens int
 }
 
 func (s SonarReasoningPro) EstimateCost(text string) float64 {
@@ -20,10 +30,14 @@ func (s SonarReasoningPro) GetProvider() string {
 
 var _ Model = new(SonarReasoningPro)
 
-// Deprecated: sonar-reasoning was removed from the Perplexity API on December 15, 2025. Requests to this model will fail.
-// Use SonarReasoningPro (sonar-reasoning-pro) as a replacement.
+// Deprecated: sonar-reasoning was removed from the Perplexity API on December 15, 2025.
+// It now runs as the Agent API "low" effort preset, the same as SonarReasoningPro.
+// Use SonarReasoningPro instead.
 type SonarReasoning struct {
 	StructuredOutput map[string]any
+	// MaxOutputTokens caps the answer, reasoning included. Perplexity allows
+	// up to 128,000 per generation when it is unset.
+	MaxOutputTokens int
 }
 
 func (s SonarReasoning) EstimateCost(text string) float64 {
@@ -40,8 +54,12 @@ func (s SonarReasoning) GetProvider() string {
 
 var _ Model = new(SonarReasoning)
 
+// SonarPro runs as the Agent API "fast" effort preset.
 type SonarPro struct {
 	StructuredOutput map[string]any
+	// MaxOutputTokens caps the answer, reasoning included. Perplexity allows
+	// up to 128,000 per generation when it is unset.
+	MaxOutputTokens int
 }
 
 func (s SonarPro) EstimateCost(text string) float64 {
@@ -58,8 +76,12 @@ func (s SonarPro) GetProvider() string {
 
 var _ Model = new(SonarPro)
 
+// Sonar runs as the perplexity/sonar model with the web_search tool.
 type Sonar struct {
 	StructuredOutput map[string]any
+	// MaxOutputTokens caps the answer, reasoning included. Perplexity allows
+	// up to 128,000 per generation when it is unset.
+	MaxOutputTokens int
 }
 
 func (s Sonar) EstimateCost(text string) float64 {

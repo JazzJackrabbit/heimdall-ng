@@ -1,12 +1,12 @@
 package providers
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,7 +18,9 @@ import (
 	"github.com/JazzJackrabbit/heimdall-ng/response"
 )
 
-var perplexityBaseUrl = "https://api.perplexity.ai/chat/completions"
+// perplexityBaseUrl is the Perplexity API root. Requests go to the Agent API
+// at {base}/v1/agent, which replaced Sonar Chat Completions.
+var perplexityBaseUrl = "https://api.perplexity.ai"
 
 type Perplexity struct {
 	apiKeys []string
@@ -42,13 +44,13 @@ func (p Perplexity) CompleteResponse(
 		if req.Tags == nil {
 			req.Tags = make(map[string]string)
 		}
-		req.Tags["request_type"] = "streaming"
+		req.Tags["request_type"] = "completion"
 
 		reqLog = &response.Logging{
 			Events: []response.Event{
 				{
 					Timestamp:   time.Now(),
-					Description: "start of call to StreamResponse",
+					Description: "start of call to CompleteResponse",
 				},
 			},
 			SystemMsg: req.SystemMessage,
@@ -85,6 +87,222 @@ func (p Perplexity) CompleteResponse(
 	return p.tryWithBackup(ctx, req, client, nil, reqLog)
 }
 
+type perplexityTool struct {
+	Type string `json:"type"`
+}
+
+type perplexityInputMessage struct {
+	Type    string `json:"type"`
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// perplexityAgentRequest is the body of POST /v1/agent. A request names
+// either a model or an effort preset.
+type perplexityAgentRequest struct {
+	Model           string           `json:"model,omitempty"`
+	Effort          string           `json:"effort,omitempty"`
+	Input           any              `json:"input"`
+	Instructions    string           `json:"instructions,omitempty"`
+	Tools           []perplexityTool `json:"tools,omitempty"`
+	MaxOutputTokens int              `json:"max_output_tokens,omitempty"`
+	ResponseFormat  map[string]any   `json:"response_format,omitempty"`
+	Stream          bool             `json:"stream"`
+}
+
+// perplexityTarget is how a Sonar model type is addressed on the Agent API.
+// Perplexity's Sonar migration guide maps sonar to the perplexity/sonar model
+// with the web_search tool, sonar-pro to the "fast" preset and
+// sonar-reasoning-pro to the "low" preset. Presets search the web by default.
+type perplexityTarget struct {
+	model  string
+	effort string
+	tools  []perplexityTool
+}
+
+func perplexityParams(m models.Model) (perplexityTarget, map[string]any, int, error) {
+	switch m := m.(type) {
+	case models.Sonar:
+		return perplexityTarget{
+			model: "perplexity/sonar",
+			tools: []perplexityTool{{Type: "web_search"}},
+		}, m.StructuredOutput, m.MaxOutputTokens, nil
+	case models.SonarPro:
+		return perplexityTarget{effort: "fast"}, m.StructuredOutput, m.MaxOutputTokens, nil
+	case models.SonarReasoningPro:
+		return perplexityTarget{effort: "low"}, m.StructuredOutput, m.MaxOutputTokens, nil
+	case models.SonarReasoning: //nolint:staticcheck // backward compatibility
+		return perplexityTarget{effort: "low"}, m.StructuredOutput, m.MaxOutputTokens, nil
+	}
+	return perplexityTarget{}, nil, 0, fmt.Errorf(
+		"model %s is not a perplexity model",
+		m.GetName(),
+	)
+}
+
+// perplexityResponseFormat builds response_format from StructuredOutput. It
+// takes either the schema itself or a {"name", "schema"} wrapper.
+func perplexityResponseFormat(structured map[string]any) map[string]any {
+	if len(structured) == 0 {
+		return nil
+	}
+	name := "output"
+	schema := structured
+	if inner, ok := structured["schema"].(map[string]any); ok {
+		schema = inner
+		if n, ok := structured["name"].(string); ok && n != "" {
+			name = n
+		}
+	}
+	return map[string]any{
+		"type": "json_schema",
+		"json_schema": map[string]any{
+			"name":   name,
+			"schema": schema,
+			"strict": true,
+		},
+	}
+}
+
+func preparePerplexityRequest(req request.Completion) (perplexityAgentRequest, error) {
+	target, structured, maxTokens, err := perplexityParams(req.Model)
+	if err != nil {
+		return perplexityAgentRequest{}, err
+	}
+
+	var input any = req.UserMessage
+	if len(req.History) > 0 {
+		messages := make([]perplexityInputMessage, 0, len(req.History)+1)
+		for _, his := range req.History {
+			messages = append(messages, perplexityInputMessage{
+				Type:    "message",
+				Role:    his.Role,
+				Content: his.Content,
+			})
+		}
+		messages = append(messages, perplexityInputMessage{
+			Type:    "message",
+			Role:    "user",
+			Content: req.UserMessage,
+		})
+		input = messages
+	}
+
+	return perplexityAgentRequest{
+		Model:           target.model,
+		Effort:          target.effort,
+		Input:           input,
+		Instructions:    req.SystemMessage,
+		Tools:           target.tools,
+		MaxOutputTokens: maxTokens,
+		ResponseFormat:  perplexityResponseFormat(structured),
+		Stream:          true,
+	}, nil
+}
+
+type perplexityAnnotation struct {
+	Type  string `json:"type"`
+	URL   string `json:"url"`
+	Title string `json:"title"`
+}
+
+type perplexitySearchResult struct {
+	URL   string `json:"url"`
+	Title string `json:"title"`
+}
+
+type perplexityOutputItem struct {
+	Type    string `json:"type"`
+	Content []struct {
+		Type        string                 `json:"type"`
+		Annotations []perplexityAnnotation `json:"annotations"`
+	} `json:"content"`
+	Results []perplexitySearchResult `json:"results"`
+}
+
+type perplexityUsage struct {
+	InputTokens        int `json:"input_tokens"`
+	OutputTokens       int `json:"output_tokens"`
+	TotalTokens        int `json:"total_tokens"`
+	InputTokensDetails struct {
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	} `json:"input_tokens_details"`
+	OutputTokensDetails struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	} `json:"output_tokens_details"`
+	Cost struct {
+		TotalCost float64 `json:"total_cost"`
+	} `json:"cost"`
+}
+
+type perplexityError struct {
+	Message string `json:"message"`
+	Code    string `json:"code"`
+}
+
+// perplexityEvent is one Agent API stream event, discriminated by type.
+type perplexityEvent struct {
+	Type     string               `json:"type"`
+	Delta    string               `json:"delta"`
+	Item     perplexityOutputItem `json:"item"`
+	Message  string               `json:"message"`
+	Error    *perplexityError     `json:"error"`
+	Response *struct {
+		Status string                 `json:"status"`
+		Output []perplexityOutputItem `json:"output"`
+		Usage  *perplexityUsage       `json:"usage"`
+		Error  *perplexityError       `json:"error"`
+	} `json:"response"`
+}
+
+// citationSet collects citations in arrival order, once per URL.
+type citationSet struct {
+	seen  map[string]bool
+	items []response.Citation
+}
+
+func (c *citationSet) add(url, title string) {
+	if url == "" || c.seen[url] {
+		return
+	}
+	if c.seen == nil {
+		c.seen = map[string]bool{}
+	}
+	c.seen[url] = true
+	c.items = append(c.items, response.Citation{URL: url, Title: title})
+}
+
+func (c *citationSet) addItem(item perplexityOutputItem) {
+	switch item.Type {
+	case "message":
+		for _, part := range item.Content {
+			for _, a := range part.Annotations {
+				if a.Type == "url_citation" {
+					c.add(a.URL, a.Title)
+				}
+			}
+		}
+	case "search_results":
+		for _, r := range item.Results {
+			c.add(r.URL, r.Title)
+		}
+	}
+}
+
+func perplexityErrorText(e *perplexityError, fallback string) string {
+	if e == nil || e.Message == "" {
+		if fallback != "" {
+			return fallback
+		}
+		return "unknown error"
+	}
+	if e.Code != "" {
+		return fmt.Sprintf("%s (%s)", e.Message, e.Code)
+	}
+	return e.Message
+}
+
 // doRequest implements LLMProvider.
 func (p Perplexity) doRequest(
 	ctx context.Context,
@@ -93,63 +311,9 @@ func (p Perplexity) doRequest(
 	chunkHandler func(chunk string) error,
 	key string,
 ) (response.Completion, int, error) {
-	hisLen := len(req.History)
-	requestMessages := make([]requestMessage, hisLen+2)
-	for i, his := range req.History {
-		requestMessages[i] = requestMessage(requestMessage{
-			Role:    his.Role,
-			Content: his.Content,
-		})
-	}
-
-	if hisLen == 0 {
-		requestMessages[0] = requestMessage(requestMessage{
-			Role:    "system",
-			Content: req.SystemMessage,
-		})
-		requestMessages[1] = requestMessage(requestMessage{
-			Role:    "user",
-			Content: req.UserMessage,
-		})
-	}
-	if hisLen != 0 {
-		requestMessages[hisLen+1] = requestMessage(requestMessage{
-			Role:    "system",
-			Content: req.SystemMessage,
-		})
-		requestMessages[hisLen+2] = requestMessage(requestMessage{
-			Role:    "user",
-			Content: req.UserMessage,
-		})
-	}
-
-	apiReq := openAIRequest{
-		Model:         req.Model.GetName(),
-		Messages:      requestMessages,
-		Stream:        true,
-		StreamOptions: streamOptions{IncludeUsage: true},
-		Temperature:   1.0,
-	}
-
-	var structuredOutput map[string]any
-	switch m := req.Model.(type) {
-	case models.SonarReasoningPro:
-		structuredOutput = m.StructuredOutput
-	case models.SonarReasoning: //nolint:staticcheck // backward compatibility
-		structuredOutput = m.StructuredOutput
-	case models.SonarPro:
-		structuredOutput = m.StructuredOutput
-	case models.Sonar:
-		structuredOutput = m.StructuredOutput
-	}
-
-	if len(structuredOutput) > 0 {
-		apiReq.ResponseFormat = map[string]any{
-			"type": "json_schema",
-			"json_schema": map[string]any{
-				"schema": structuredOutput,
-			},
-		}
+	apiReq, err := preparePerplexityRequest(req)
+	if err != nil {
+		return response.Completion{}, http.StatusBadRequest, err
 	}
 
 	body, err := json.Marshal(apiReq)
@@ -158,7 +322,7 @@ func (p Perplexity) doRequest(
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, "POST",
-		perplexityBaseUrl,
+		perplexityBaseUrl+"/v1/agent",
 		bytes.NewReader(body))
 	if err != nil {
 		return response.Completion{}, 0, fmt.Errorf(
@@ -168,6 +332,7 @@ func (p Perplexity) doRequest(
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("Authorization", "Bearer "+key)
 
 	resp, err := client.Do(httpReq) //nolint:gosec // URL is a known API endpoint
@@ -191,78 +356,98 @@ func (p Perplexity) doRequest(
 		)
 	}
 
-	reader := bufio.NewReader(resp.Body)
 	var fullContent strings.Builder
 	var usage response.Usage
+	var citations citationSet
 	var rawEvents []json.RawMessage
-	chunks := 0
-	now := time.Now()
+	stopReason := response.StopReason("")
 
-	for {
-		if chunks == 0 && time.Since(now).Seconds() > 3.0 {
-			return response.Completion{}, 0, context.Canceled
+	err = readSSE(resp.Body, func(e sseEvent) error {
+		var event perplexityEvent
+		if err := json.Unmarshal(e.Data, &event); err != nil {
+			return fmt.Errorf("unmarshal event: %w", err)
 		}
-		line, err := reader.ReadString('\n')
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return response.Completion{}, 0, fmt.Errorf(
-				"read line: %w",
-				err,
-			)
-		}
+		rawEvents = append(rawEvents, json.RawMessage(e.Data))
 
-		line = strings.TrimPrefix(line, "data: ")
-		line = strings.TrimSpace(line)
-		if line == "" || line == "[DONE]" {
-			continue
-		}
-
-		var chunk openAIChunk
-		if err := json.Unmarshal([]byte(line), &chunk); err != nil {
-			return response.Completion{}, 0, fmt.Errorf(
-				"unmarshal chunk: %w",
-				err,
-			)
-		}
-
-		rawEvents = append(rawEvents, json.RawMessage(line))
-
-		if len(chunk.Choices) > 0 {
-			contentDelta := chunk.Choices[0].Delta.Content
-			fullContent.WriteString(contentDelta)
-
+		switch event.Type {
+		case "response.output_text.delta":
+			if event.Delta == "" {
+				return nil
+			}
+			fullContent.WriteString(event.Delta)
 			if chunkHandler != nil {
-				if err := chunkHandler(contentDelta); err != nil {
-					return response.Completion{}, 0, err
-				}
+				return chunkHandler(event.Delta)
 			}
+		case "response.output_item.done":
+			citations.addItem(event.Item)
+		case "response.failed", "error":
+			text := perplexityErrorText(event.Error, event.Message)
+			if event.Error == nil && event.Response != nil {
+				text = perplexityErrorText(event.Response.Error, event.Message)
+			}
+			return errPerplexityStream{text}
 		}
 
-		chunks++
-		if chunk.Usage.TotalTokens != 0 {
+		if event.Response == nil {
+			return nil
+		}
+		for _, item := range event.Response.Output {
+			citations.addItem(item)
+		}
+		switch event.Response.Status {
+		case "completed":
+			stopReason = response.StopReasonStop
+		case "incomplete":
+			stopReason = response.StopReasonMaxTokens
+		case "failed", "cancelled":
+			return errPerplexityStream{perplexityErrorText(event.Response.Error, event.Response.Status)}
+		}
+		if u := event.Response.Usage; u != nil && u.TotalTokens > 0 {
 			usage = response.Usage{
-				PromptTokens:     chunk.Usage.PromptTokens,
-				CompletionTokens: chunk.Usage.CompletionTokens,
-				TotalTokens:      chunk.Usage.TotalTokens,
+				PromptTokens:      u.InputTokens,
+				CompletionTokens:  u.OutputTokens,
+				TotalTokens:       u.TotalTokens,
+				CachedInputTokens: u.InputTokensDetails.CacheReadInputTokens,
+				CacheWriteTokens:  u.InputTokensDetails.CacheCreationInputTokens,
+				ReasoningTokens:   u.OutputTokensDetails.ReasoningTokens,
+				CostUSD:           u.Cost.TotalCost,
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		var streamErr errPerplexityStream
+		if errors.As(err, &streamErr) {
+			// Failures reported after the 200 are treated as server errors
+			// and retried.
+			return response.Completion{}, http.StatusBadGateway, err
+		}
+		return response.Completion{}, 0, err
 	}
 
-	finalContent := fullContent.String()
 	rawResp, err := json.Marshal(rawEvents)
 	if err != nil {
 		return response.Completion{}, 0, fmt.Errorf("marshal raw response events: %w", err)
 	}
 
 	return response.Completion{
-		Content:     finalContent,
+		Content:     fullContent.String(),
 		Model:       req.Model.GetName(),
 		Usage:       usage,
+		StopReason:  stopReason,
+		Citations:   citations.items,
 		RawRequest:  body,
 		RawResponse: rawResp,
 	}, 0, nil
+}
+
+// errPerplexityStream is a failure Perplexity reported inside the stream.
+type errPerplexityStream struct {
+	message string
+}
+
+func (e errPerplexityStream) Error() string {
+	return "perplexity stream error: " + e.message
 }
 
 func (p Perplexity) Name() string {
