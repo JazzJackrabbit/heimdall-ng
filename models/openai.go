@@ -68,7 +68,6 @@ type GPT41 struct {
 	// The expected format:
 	//
 	// map["file-name.pdf"]"data:application/pdf;base64," + encodedString
-	// Only provide a pdf file or an image file, not both.
 	PdfFile map[string]string
 	// ImageFile enables vision for the request
 	ImageFile []OpenaiImagePayload
@@ -108,7 +107,6 @@ type GPT41Mini struct {
 	// The expected format:
 	//
 	// map["file-name.pdf"]"data:application/pdf;base64," + encodedString
-	// Only provide a pdf file or an image file, not both.
 	PdfFile map[string]string
 	// ImageFile enables vision for the request
 	ImageFile []OpenaiImagePayload
@@ -149,7 +147,6 @@ type GPT41Nano struct {
 	// The expected format:
 	//
 	// map["file-name.pdf"]"data:application/pdf;base64," + encodedString
-	// Only provide a pdf file or an image file, not both.
 	PdfFile map[string]string
 	// ImageFile enables vision for the request
 	ImageFile []OpenaiImagePayload
@@ -225,7 +222,6 @@ type O1 struct {
 	// The expected format:
 	//
 	// map["file-name.pdf"]"data:application/pdf;base64," + encodedString
-	// Only provide a pdf file or an image file, not both.
 	PdfFile map[string]string
 	// ImageFile enables vision for the request
 	ImageFile []OpenaiImagePayload
@@ -308,7 +304,6 @@ type GPT4O struct {
 	// The expected format:
 	//
 	// map["file-name.pdf"]"data:application/pdf;base64," + encodedString
-	// Only provide a pdf file or an image file, not both.
 	PdfFile map[string]string
 	// ImageFile enables vision for the request
 	ImageFile []OpenaiImagePayload
@@ -393,10 +388,17 @@ type GPT5 struct {
 	// The expected format:
 	//
 	// map["file-name.pdf"]"data:application/pdf;base64," + encodedString
-	// Only provide a pdf file or an image file, not both.
 	PdfFile map[string]string
 	// ImageFile enables vision for the request
 	ImageFile []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT5) EstimateCost(text string) float64 {
@@ -435,10 +437,17 @@ type GPT5Mini struct {
 	// The expected format:
 	//
 	// map["file-name.pdf"]"data:application/pdf;base64," + encodedString
-	// Only provide a pdf file or an image file, not both.
 	PdfFile map[string]string
 	// ImageFile enables vision for the request
 	ImageFile []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT5Mini) EstimateCost(text string) float64 {
@@ -477,10 +486,17 @@ type GPT5Nano struct {
 	// The expected format:
 	//
 	// map["file-name.pdf"]"data:application/pdf;base64," + encodedString
-	// Only provide a pdf file or an image file, not both.
 	PdfFile map[string]string
 	// ImageFile enables vision for the request
 	ImageFile []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT5Nano) EstimateCost(text string) float64 {
@@ -518,7 +534,6 @@ type GPT5Chat struct {
 	// The expected format:
 	//
 	// map["file-name.pdf"]"data:application/pdf;base64," + encodedString
-	// Only provide a pdf file or an image file, not both.
 	PdfFile map[string]string
 	// ImageFile enables vision for the request
 	ImageFile []OpenaiImagePayload
@@ -542,6 +557,14 @@ type GPT51 struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT51) EstimateCost(text string) float64 {
@@ -584,6 +607,14 @@ type GPT51Codex struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT51Codex) EstimateCost(text string) float64 {
@@ -606,6 +637,14 @@ type GPT51CodexMini struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT51CodexMini) EstimateCost(text string) float64 {
@@ -626,6 +665,14 @@ type GPT52 struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT52) EstimateCost(text string) float64 {
@@ -646,6 +693,14 @@ type GPT53Codex struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT53Codex) EstimateCost(text string) float64 {
@@ -675,6 +730,14 @@ type GPT54 struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT54) EstimateCost(text string) float64 {
@@ -704,6 +767,14 @@ type GPT54Mini struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT54Mini) EstimateCost(text string) float64 {
@@ -733,6 +804,14 @@ type GPT54Nano struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT54Nano) EstimateCost(text string) float64 {
@@ -762,6 +841,14 @@ type GPT55 struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT55) EstimateCost(text string) float64 {
@@ -791,6 +878,14 @@ type GPT56Sol struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT56Sol) EstimateCost(text string) float64 {
@@ -820,6 +915,14 @@ type GPT56Terra struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT56Terra) EstimateCost(text string) float64 {
@@ -849,6 +952,14 @@ type GPT56Luna struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 func (g GPT56Luna) EstimateCost(text string) float64 {
@@ -874,11 +985,19 @@ func (g GPT56Luna) GetProvider() string {
 var _ Model = new(GPT56Luna)
 var _ CostBreakdown = new(GPT56Luna)
 
-// GPT6Astra does not accept temperature or top_p; the provider drops those request fields.
+// GPT6Astra does not accept temperature or top_p, so the provider never sends them.
 type GPT6Astra struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 // Prompts over 272K input tokens are billed at a higher rate.
@@ -905,12 +1024,20 @@ func (g GPT6Astra) GetProvider() string {
 var _ Model = new(GPT6Astra)
 var _ CostBreakdown = new(GPT6Astra)
 
-// GPT6Sol accepts temperature and top_p only at reasoning effort none, which heimdall does
-// not set, so the provider drops those request fields.
+// GPT6Sol accepts temperature and top_p only at reasoning effort none. The
+// provider sends them only when ReasoningEffort is ReasoningNone.
 type GPT6Sol struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 // Prompts over 272K input tokens are billed at a higher rate.
@@ -937,12 +1064,20 @@ func (g GPT6Sol) GetProvider() string {
 var _ Model = new(GPT6Sol)
 var _ CostBreakdown = new(GPT6Sol)
 
-// GPT6Luna accepts temperature and top_p only at reasoning effort none, which heimdall does
-// not set, so the provider drops those request fields.
+// GPT6Luna accepts temperature and top_p only at reasoning effort none. The
+// provider sends them only when ReasoningEffort is ReasoningNone.
 type GPT6Luna struct {
 	StructuredOutput map[string]any
 	PdfFile          map[string]string
 	ImageFile        []OpenaiImagePayload
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	ReasoningEffort ReasoningEffort
+	// Verbosity is sent as text.verbosity. Empty uses the API default, medium.
+	Verbosity Verbosity
+	// MaxOutputTokens caps reasoning and answer tokens together. Zero leaves
+	// the limit to the API.
+	MaxOutputTokens int
 }
 
 // Prompts over 272K input tokens are billed at a higher rate.

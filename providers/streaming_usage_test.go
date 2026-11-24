@@ -89,10 +89,9 @@ func TestAnthropicStreamingUsageParsing(t *testing.T) {
 }
 
 func TestOpenAIStreamingUsageParsing(t *testing.T) {
-	body := `data: {"choices":[{"delta":{"content":"Hello"}}]}` + "\n\n" +
-		`data: {"choices":[{"delta":{"content":"!"}}]}` + "\n\n" +
-		`data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}` + "\n\n" +
-		"data: [DONE]\n\n"
+	body := `data: {"type":"response.output_text.delta","delta":"Hello"}` + "\n\n" +
+		`data: {"type":"response.output_text.delta","delta":"!"}` + "\n\n" +
+		`data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}` + "\n\n"
 
 	server := sseServer(t, body)
 	original := openAIBaseURL
@@ -113,8 +112,8 @@ func TestOpenAIStreamingUsageParsing(t *testing.T) {
 }
 
 func TestGrokStreamingUsageParsing(t *testing.T) {
-	body := `data: {"choices":[{"delta":{"content":"Hello"}}]}` + "\n\n" +
-		`data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}` + "\n\n" +
+	body := `data: {"type":"response.output_text.delta","delta":"Hello"}` + "\n\n" +
+		`data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":8,"output_tokens":3,"total_tokens":11}}}` + "\n\n" +
 		"data: [DONE]\n\n"
 
 	server := sseServer(t, body)

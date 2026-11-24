@@ -1,0 +1,10 @@
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_x1","status":"in_progress"}}
+
+data: {"type":"response.reasoning_text.delta","sequence_number":1,"item_id":"rs_x1","output_index":0,"content_index":0,"delta":"Thinking it over."}
+
+data: {"type":"response.output_text.delta","sequence_number":2,"item_id":"msg_x1","output_index":1,"content_index":0,"delta":"Hello"}
+
+data: {"type":"response.completed","sequence_number":3,"response":{"id":"resp_x1","status":"completed","usage":{"input_tokens":8,"input_tokens_details":{"cached_tokens":0},"output_tokens":30,"output_tokens_details":{"reasoning_tokens":27},"total_tokens":38}}}
+
+data: [DONE]
+
