@@ -53,3 +53,13 @@ func compatStopReason(finishReason string) response.StopReason {
 		return response.StopReasonStop
 	}
 }
+
+type imageURL struct {
+	URL    string `json:"url"`
+	Detail string `json:"detail"`
+}
+
+type imageInput struct {
+	Type     string   `json:"type"`
+	ImageURL imageURL `json:"image_url"`
+}
