@@ -1,15 +1,15 @@
 package providers
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +19,14 @@ import (
 )
 
 var anthropicBaseUrl = "https://api.anthropic.com/v1"
+
+// anthropicVersion is the Messages API version heimdall speaks. From this
+// version on, temperature, top_p and top_k are rejected on every model.
+const anthropicVersion = "2026-10-21"
+
+// anthropicDefaultMaxTokens is max_tokens when the model sets no
+// MaxOutputTokens.
+const anthropicDefaultMaxTokens = 4096
 
 type Anthropic struct {
 	apiKeys []string
@@ -52,20 +60,174 @@ type anthropicMsg struct {
 	Content any    `json:"content"`
 }
 
-type anthropicRequest struct {
-	System      string         `json:"system"`
-	Model       string         `json:"model"`
-	Messages    []anthropicMsg `json:"messages"`
-	Stream      bool           `json:"stream"`
-	MaxTokens   int            `json:"max_tokens"`
-	Temperature float32        `json:"temperature,omitempty"`
-	TopP        float32        `json:"top_p,omitempty"`
-	Betas       []string       `json:"-"` // Sent as header, not in body
+type anthropicThinkingConfig struct {
+	Type    string `json:"type"`
+	Display string `json:"display,omitempty"`
 }
 
-type anthropicRequestWithStructuredOutput struct {
-	anthropicRequest
-	OutputConfig map[string]any `json:"output_config,omitempty"`
+type anthropicOutputConfig struct {
+	Effort string         `json:"effort,omitempty"`
+	Format map[string]any `json:"format,omitempty"`
+}
+
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+}
+
+type anthropicRequest struct {
+	Model        string                   `json:"model"`
+	System       string                   `json:"system,omitempty"`
+	Messages     []anthropicMsg           `json:"messages"`
+	MaxTokens    int                      `json:"max_tokens"`
+	Stream       bool                     `json:"stream"`
+	Thinking     *anthropicThinkingConfig `json:"thinking,omitempty"`
+	OutputConfig *anthropicOutputConfig   `json:"output_config,omitempty"`
+	CacheControl *anthropicCacheControl   `json:"cache_control,omitempty"`
+}
+
+// buildAnthropicRequest turns a completion request into a Messages API body.
+// The returned notes describe options that were dropped because the model
+// does not accept them.
+func buildAnthropicRequest(req request.Completion) (anthropicRequest, []string, error) {
+	model, ok := req.Model.(models.AnthropicModel)
+	if !ok {
+		return anthropicRequest{}, nil, fmt.Errorf(
+			"model %s is not an anthropic model", req.Model.GetName(),
+		)
+	}
+	params := model.GetAnthropicParams()
+
+	var notes []string
+
+	messages := make([]anthropicMsg, 0, len(req.History)+1)
+	for _, his := range req.History {
+		messages = append(messages, anthropicMsg{Role: his.Role, Content: his.Content})
+	}
+	messages = append(messages, anthropicUserMessage(req.UserMessage, params))
+
+	apiReq := anthropicRequest{
+		Model:     model.GetName(),
+		System:    req.SystemMessage,
+		Messages:  messages,
+		MaxTokens: anthropicDefaultMaxTokens,
+		Stream:    true,
+	}
+	if params.MaxOutputTokens > 0 {
+		apiReq.MaxTokens = params.MaxOutputTokens
+	}
+
+	effort := params.Effort
+	if effort != "" {
+		rm, ok := model.(models.ReasoningModel)
+		if !ok || !models.AcceptsReasoningEffort(rm, effort) {
+			notes = append(notes, fmt.Sprintf(
+				"effort %q dropped: %s does not accept it", effort, model.GetName(),
+			))
+			effort = ""
+		}
+	}
+
+	if tm, ok := model.(models.AnthropicThinkingModel); ok {
+		thinking := params.Thinking
+		if thinking == models.AnthropicThinkingDisabled && !tm.CanDisableThinking(effort) {
+			notes = append(notes, fmt.Sprintf(
+				"thinking disabled dropped: %s cannot turn thinking off at this effort",
+				model.GetName(),
+			))
+			thinking = ""
+		}
+		if thinking == "" && req.IncludeThoughts {
+			thinking = models.AnthropicThinkingAdaptive
+		}
+		if thinking != "" {
+			apiReq.Thinking = &anthropicThinkingConfig{Type: string(thinking)}
+			if thinking != models.AnthropicThinkingDisabled && req.IncludeThoughts {
+				apiReq.Thinking.Display = "summarized"
+			}
+		}
+	}
+
+	if effort != "" || len(params.StructuredOutput) > 0 {
+		apiReq.OutputConfig = &anthropicOutputConfig{Effort: string(effort)}
+		if len(params.StructuredOutput) > 0 {
+			apiReq.OutputConfig.Format = map[string]any{
+				"type":   "json_schema",
+				"schema": params.StructuredOutput,
+			}
+		}
+	}
+
+	if req.CachePrompt {
+		apiReq.CacheControl = &anthropicCacheControl{Type: "ephemeral"}
+	}
+
+	return apiReq, notes, nil
+}
+
+// anthropicUserMessage builds the final user turn: images first, then PDFs,
+// then the text.
+func anthropicUserMessage(userMsg string, params models.AnthropicParams) anthropicMsg {
+	if len(params.Images) == 0 && len(params.ImageFile) == 0 && len(params.PdfFiles) == 0 {
+		return anthropicMsg{Role: "user", Content: userMsg}
+	}
+
+	content := []any{}
+	addImage := func(mediaType, data string) {
+		if idx := strings.Index(mediaType, "#"); idx > 0 {
+			mediaType = mediaType[:idx]
+		}
+		content = append(content, anthropicMediaPayload{
+			Type: "image",
+			Source: mediaSource{
+				Type:      "base64",
+				MediaType: mediaType,
+				Data:      data,
+			},
+		})
+	}
+
+	for _, img := range params.Images {
+		addImage(string(img.MediaType), img.Data)
+	}
+	keys := make([]models.AnthropicImageType, 0, len(params.ImageFile))
+	for k := range params.ImageFile {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		addImage(string(k), params.ImageFile[k])
+	}
+
+	for _, pdf := range params.PdfFiles {
+		content = append(content, anthropicMediaPayload{
+			Type: "document",
+			Source: mediaSource{
+				Type:      "base64",
+				MediaType: "application/pdf",
+				Data:      string(pdf),
+			},
+		})
+	}
+
+	content = append(content, anthropicTextPayload{Type: "text", Text: userMsg})
+
+	return anthropicMsg{Role: "user", Content: content}
+}
+
+// logAnthropicNotes builds the request once up front so that dropped options
+// are recorded on the request log and invalid models fail before any call.
+func logAnthropicNotes(req request.Completion, reqLog *response.Logging) error {
+	_, notes, err := buildAnthropicRequest(req)
+	if err != nil {
+		return err
+	}
+	for _, note := range notes {
+		reqLog.Events = append(reqLog.Events, response.Event{
+			Timestamp:   time.Now(),
+			Description: note,
+		})
+	}
+	return nil
 }
 
 // CompleteResponse implements LLMProvider.
@@ -98,6 +260,10 @@ func (a Anthropic) CompleteResponse(
 		reqLog = requestLog
 	}
 
+	if err := logAnthropicNotes(req, reqLog); err != nil {
+		return response.Completion{}, err
+	}
+
 	for i, key := range a.apiKeys {
 		reqLog.Events = append(reqLog.Events, response.Event{
 			Timestamp: time.Now(),
@@ -124,6 +290,80 @@ func (a Anthropic) CompleteResponse(
 	return a.tryWithBackup(ctx, req, client, nil, reqLog)
 }
 
+type anthropicUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	OutputTokensDetails      struct {
+		ThinkingTokens int `json:"thinking_tokens"`
+	} `json:"output_tokens_details"`
+}
+
+// merge takes every non-zero count from u. message_start and message_delta
+// each carry part of the usage, and message_delta counts are cumulative.
+func (a *anthropicUsage) merge(u anthropicUsage) {
+	if u.InputTokens > 0 {
+		a.InputTokens = u.InputTokens
+	}
+	if u.OutputTokens > 0 {
+		a.OutputTokens = u.OutputTokens
+	}
+	if u.CacheCreationInputTokens > 0 {
+		a.CacheCreationInputTokens = u.CacheCreationInputTokens
+	}
+	if u.CacheReadInputTokens > 0 {
+		a.CacheReadInputTokens = u.CacheReadInputTokens
+	}
+	if u.OutputTokensDetails.ThinkingTokens > 0 {
+		a.OutputTokensDetails.ThinkingTokens = u.OutputTokensDetails.ThinkingTokens
+	}
+}
+
+func (a *anthropicUsage) toUsage() response.Usage {
+	prompt := a.InputTokens + a.CacheCreationInputTokens + a.CacheReadInputTokens
+	return response.Usage{
+		PromptTokens:      prompt,
+		CompletionTokens:  a.OutputTokens,
+		TotalTokens:       prompt + a.OutputTokens,
+		CachedInputTokens: a.CacheReadInputTokens,
+		CacheWriteTokens:  a.CacheCreationInputTokens,
+		ReasoningTokens:   a.OutputTokensDetails.ThinkingTokens,
+	}
+}
+
+type anthropicStreamEvent struct {
+	Type  string `json:"type"`
+	Index int    `json:"index"`
+	Delta struct {
+		Type       string `json:"type"`
+		Text       string `json:"text"`
+		Thinking   string `json:"thinking"`
+		StopReason string `json:"stop_reason"`
+	} `json:"delta"`
+	Message struct {
+		Usage anthropicUsage `json:"usage"`
+	} `json:"message"`
+	Usage anthropicUsage `json:"usage"`
+	Error struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func anthropicStopReason(reason string) response.StopReason {
+	switch reason {
+	case "":
+		return ""
+	case "max_tokens", "model_context_window_exceeded":
+		return response.StopReasonMaxTokens
+	case "refusal":
+		return response.StopReasonRefusal
+	default:
+		return response.StopReasonStop
+	}
+}
+
 // doRequest implements LLMProvider.
 func (a Anthropic) doRequest(
 	ctx context.Context,
@@ -132,308 +372,12 @@ func (a Anthropic) doRequest(
 	chunkHandler func(chunk string) error,
 	key string,
 ) (response.Completion, int, error) {
-	modelName := req.Model.GetName()
-
-	var messages []anthropicMsg
-
-	if len(req.History) > 0 {
-		for _, his := range req.History {
-			messages = append(messages, anthropicMsg{
-				Role:    his.Role,
-				Content: his.Content,
-			})
-		}
+	apiReq, _, err := buildAnthropicRequest(req)
+	if err != nil {
+		return response.Completion{}, 0, err
 	}
 
-	switch modelName {
-	case models.AnthropicClaude3OpusAlias: //nolint:staticcheck // backward compatibility
-		msgs, err := prepareClaude3Opus(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude35HaikuAlias: //nolint:staticcheck // backward compatibility
-		msgs, err := prepareClaude35Haiku(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude35SonnetAlias: //nolint:staticcheck // backward compatibility
-		msgs, err := prepareClaude35Sonnet(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude37SonnetAlias: //nolint:staticcheck // backward compatibility
-		msgs, err := prepareClaude37Sonnet(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude4SonnetAlias: //nolint:staticcheck // backward compatibility
-		msgs, err := prepareClaude4Sonnet(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude4OpusAlias: //nolint:staticcheck // backward compatibility
-		msgs, err := prepareClaude4Opus(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude45HaikuAlias:
-		msgs, err := prepareClaude45Haiku(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude45OpusAlias:
-		msgs, err := prepareClaude45Opus(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude45SonnetAlias:
-		msgs, err := prepareClaude45Sonnet(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude46OpusAlias:
-		msgs, err := prepareClaude46Opus(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude46SonnetAlias:
-		msgs, err := prepareClaude46Sonnet(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude47OpusAlias:
-		msgs, err := prepareClaude47Opus(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude48OpusAlias:
-		msgs, err := prepareClaude48Opus(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude5OpusAlias:
-		msgs, err := prepareClaude5Opus(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude5SonnetAlias:
-		msgs, err := prepareClaude5Sonnet(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaudeFable5Alias:
-		msgs, err := prepareClaudeFable5(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaude55OpusAlias:
-		msgs, err := prepareClaude55Opus(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	case models.AnthropicClaudeFable51Alias:
-		msgs, err := prepareClaudeFable51(
-			req.Model,
-			req.UserMessage,
-		)
-		if err != nil {
-			return response.Completion{}, 0, err
-		}
-		messages = append(messages, msgs...)
-	}
-
-	maxTokens := 4096
-
-	// Extract structured output and model-specific options
-	var structuredOutput map[string]any
-	var betas []string
-	// Claude 4.7 and later return 400 when temperature or top_p is set to a
-	// non-default value, so those fields are dropped for them.
-	var omitSampling bool
-	switch m := req.Model.(type) {
-	case models.Claude3Opus:
-		structuredOutput = m.StructuredOutput
-	case models.Claude35Sonnet:
-		structuredOutput = m.StructuredOutput
-	case models.Claude35Haiku:
-		structuredOutput = m.StructuredOutput
-	case models.Claude37Sonnet:
-		structuredOutput = m.StructuredOutput
-	case models.Claude4Sonnet: //nolint:staticcheck // backward compatibility
-		structuredOutput = m.StructuredOutput
-	case models.Claude4Opus: //nolint:staticcheck // backward compatibility
-		structuredOutput = m.StructuredOutput
-	case models.Claude45Haiku:
-		structuredOutput = m.StructuredOutput
-	case models.Claude45Sonnet:
-		structuredOutput = m.StructuredOutput
-	case models.Claude45Opus:
-		structuredOutput = m.StructuredOutput
-	case models.Claude46Opus:
-		structuredOutput = m.StructuredOutput
-		if m.MaxOutputTokens > 0 {
-			maxTokens = m.MaxOutputTokens
-		}
-		if m.ExtendedContext {
-			betas = append(betas, "context-1m-2025-08-07")
-		}
-	case models.Claude46Sonnet:
-		structuredOutput = m.StructuredOutput
-		if m.MaxOutputTokens > 0 {
-			maxTokens = m.MaxOutputTokens
-		}
-		if m.ExtendedContext {
-			betas = append(betas, "context-1m-2025-08-07")
-		}
-	case models.Claude47Opus:
-		structuredOutput = m.StructuredOutput
-		omitSampling = true
-		if m.MaxOutputTokens > 0 {
-			maxTokens = m.MaxOutputTokens
-		}
-	case models.Claude48Opus:
-		structuredOutput = m.StructuredOutput
-		omitSampling = true
-		if m.MaxOutputTokens > 0 {
-			maxTokens = m.MaxOutputTokens
-		}
-	case models.Claude5Opus:
-		structuredOutput = m.StructuredOutput
-		omitSampling = true
-		if m.MaxOutputTokens > 0 {
-			maxTokens = m.MaxOutputTokens
-		}
-	case models.Claude5Sonnet:
-		structuredOutput = m.StructuredOutput
-		omitSampling = true
-		if m.MaxOutputTokens > 0 {
-			maxTokens = m.MaxOutputTokens
-		}
-	case models.ClaudeFable5:
-		structuredOutput = m.StructuredOutput
-		omitSampling = true
-		if m.MaxOutputTokens > 0 {
-			maxTokens = m.MaxOutputTokens
-		}
-	case models.Claude55Opus:
-		structuredOutput = m.StructuredOutput
-		omitSampling = true
-		if m.MaxOutputTokens > 0 {
-			maxTokens = m.MaxOutputTokens
-		}
-	case models.ClaudeFable51:
-		structuredOutput = m.StructuredOutput
-		omitSampling = true
-		if m.MaxOutputTokens > 0 {
-			maxTokens = m.MaxOutputTokens
-		}
-	}
-
-	if len(structuredOutput) > 0 {
-		betas = append(betas, "structured-outputs-2025-11-13")
-	}
-
-	temperature, topP := req.Temperature, req.TopP
-	if omitSampling {
-		temperature, topP = 0, 0
-	}
-
-	apiReq := anthropicRequest{
-		System:      req.SystemMessage,
-		Model:       modelName,
-		Messages:    messages,
-		Stream:      true,
-		MaxTokens:   maxTokens,
-		Temperature: temperature,
-		TopP:        topP,
-	}
-
-	var body []byte
-	var err error
-	if len(structuredOutput) > 0 {
-		reqWithOutput := anthropicRequestWithStructuredOutput{
-			anthropicRequest: apiReq,
-			OutputConfig: map[string]any{
-				"format": map[string]any{
-					"type":   "json_schema",
-					"schema": structuredOutput,
-				},
-			},
-		}
-		body, err = json.Marshal(reqWithOutput)
-	} else {
-		body, err = json.Marshal(apiReq)
-	}
+	body, err := json.Marshal(apiReq)
 	if err != nil {
 		return response.Completion{}, 0, err
 	}
@@ -447,10 +391,7 @@ func (a Anthropic) doRequest(
 
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("X-Api-Key", key)
-	httpReq.Header.Set("Anthropic-Version", "2023-06-01")
-	if len(betas) > 0 {
-		httpReq.Header.Set("anthropic-beta", strings.Join(betas, ","))
-	}
+	httpReq.Header.Set("Anthropic-Version", anthropicVersion)
 
 	resp, err := client.Do(httpReq) //nolint:gosec // URL is a known API endpoint
 	if err != nil {
@@ -459,90 +400,67 @@ func (a Anthropic) doRequest(
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return response.Completion{}, resp.StatusCode, fmt.Errorf(
-			"anthropic returned status %d",
+			"anthropic returned status %d: %s",
 			resp.StatusCode,
+			strings.TrimSpace(string(msg)),
 		)
 	}
 
-	scanner := bufio.NewScanner(resp.Body)
-	var fullContent strings.Builder
-	var rawEvents []json.RawMessage
+	var (
+		content    strings.Builder
+		thoughts   strings.Builder
+		rawEvents  []json.RawMessage
+		usage      anthropicUsage
+		stopReason response.StopReason
+		// thinkingBlock is the index of the last thinking block written, so
+		// separate blocks are joined with a blank line.
+		thinkingBlock = -1
+	)
 
-	chunks := 0
-	now := time.Now()
-	isRunning := true
-
-	type DeltaEvent struct {
-		Type  string `json:"type"`
-		Index int    `json:"index"`
-		Delta struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"delta"`
-		Message struct {
-			Usage struct {
-				InputTokens  int `json:"input_tokens"`
-				OutputTokens int `json:"output_tokens"`
-			} `json:"usage"`
-		} `json:"message"`
-		Usage struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
-		} `json:"usage"`
-	}
-
-	var inputTokens, outputTokens int
-
-	for isRunning {
-		if chunks == 0 && time.Since(now).Seconds() > 3.0 {
-			return response.Completion{}, 0, context.Canceled
+	err = readSSE(resp.Body, func(e sseEvent) error {
+		var event anthropicStreamEvent
+		if err := json.Unmarshal(e.Data, &event); err != nil {
+			return fmt.Errorf("decode anthropic event: %w", err)
 		}
+		rawEvents = append(rawEvents, json.RawMessage(e.Data))
 
-		var completeText strings.Builder
-
-		for scanner.Scan() {
-			line := scanner.Text()
-
-			if strings.HasPrefix(line, "data: ") {
-				dataStr := strings.TrimPrefix(line, "data: ")
-				var event DeltaEvent
-				err := json.Unmarshal([]byte(dataStr), &event)
-				if err != nil {
-					return response.Completion{}, 0, err
-				}
-
-				rawEvents = append(rawEvents, json.RawMessage(dataStr))
-
-				if event.Type == "content_block_delta" &&
-					event.Delta.Type == "text_delta" {
-					completeText.WriteString(event.Delta.Text)
-
-					if chunkHandler != nil {
-						if err := chunkHandler(event.Delta.Text); err != nil {
-							return response.Completion{}, 0, err
-						}
+		switch event.Type {
+		case "message_start":
+			usage.merge(event.Message.Usage)
+		case "content_block_delta":
+			switch event.Delta.Type {
+			case "text_delta":
+				content.WriteString(event.Delta.Text)
+				if chunkHandler != nil {
+					if err := chunkHandler(event.Delta.Text); err != nil {
+						return err
 					}
 				}
-
-				// Anthropic reports usage across two events: input_tokens in
-				// message_start, cumulative output_tokens in message_delta.
-				if event.Type == "message_start" && event.Message.Usage.InputTokens > 0 {
-					inputTokens = event.Message.Usage.InputTokens
+			case "thinking_delta":
+				if thinkingBlock >= 0 && thinkingBlock != event.Index {
+					thoughts.WriteString("\n\n")
 				}
-				if event.Usage.OutputTokens > 0 {
-					outputTokens = event.Usage.OutputTokens
-				}
-
-				chunks++
+				thinkingBlock = event.Index
+				thoughts.WriteString(event.Delta.Thinking)
 			}
+		case "message_delta":
+			usage.merge(event.Usage)
+			if r := anthropicStopReason(event.Delta.StopReason); r != "" {
+				stopReason = r
+			}
+		case "error":
+			return fmt.Errorf(
+				"anthropic stream error %s: %s",
+				event.Error.Type,
+				event.Error.Message,
+			)
 		}
-
-		if err := scanner.Err(); err != nil {
-			return response.Completion{}, 0, fmt.Errorf("read stream: %w", err)
-		}
-		fullContent = completeText
-		isRunning = false
+		return nil
+	})
+	if err != nil {
+		return response.Completion{}, 0, fmt.Errorf("read stream: %w", err)
 	}
 
 	rawResp, err := json.Marshal(rawEvents)
@@ -551,14 +469,11 @@ func (a Anthropic) doRequest(
 	}
 
 	return response.Completion{
-		Content: fullContent.String(),
-		Model:   req.Model.GetName(),
-		// TODO: try to standardize this across providers
-		Usage: response.Usage{
-			PromptTokens:     inputTokens,
-			CompletionTokens: outputTokens,
-			TotalTokens:      inputTokens + outputTokens,
-		},
+		Content:     content.String(),
+		Thoughts:    thoughts.String(),
+		Model:       req.Model.GetName(),
+		Usage:       usage.toUsage(),
+		StopReason:  stopReason,
 		RawRequest:  body,
 		RawResponse: rawResp,
 	}, 0, nil
@@ -597,6 +512,10 @@ func (a Anthropic) StreamResponse(
 	}
 	if requestLog != nil {
 		reqLog = requestLog
+	}
+
+	if err := logAnthropicNotes(req, reqLog); err != nil {
+		return response.Completion{}, err
 	}
 
 	for i, key := range a.apiKeys {
@@ -721,648 +640,3 @@ func (a Anthropic) tryWithBackup(
 }
 
 var _ LLMProvider = new(Anthropic)
-
-func prepareClaude3Opus(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude3Opus)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude3Opus failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude35Sonnet(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude35Sonnet)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude35Sonnet failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude35Haiku(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude35Haiku)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude35Haiku failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude37Sonnet(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude37Sonnet)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude37Sonnet failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude4Sonnet(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude4Sonnet) //nolint:staticcheck // backward compatibility
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude4Sonnet failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude4Opus(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude4Opus) //nolint:staticcheck // backward compatibility
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude4Opus failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude45Haiku(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude45Haiku)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude45Haiku failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude45Opus(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude45Opus)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude45Opus failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude45Sonnet(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude45Sonnet)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude45Sonnet failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude46Opus(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude46Opus)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude46Opus failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude46Sonnet(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude46Sonnet)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude46Sonnet failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude47Opus(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude47Opus)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude47Opus failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude48Opus(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude48Opus)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude48Opus failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude5Opus(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude5Opus)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude5Opus failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude5Sonnet(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude5Sonnet)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude5Sonnet failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaudeFable5(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.ClaudeFable5)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.ClaudeFable5 failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaude55Opus(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.Claude55Opus)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.Claude55Opus failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func prepareClaudeFable51(
-	requestedModel models.Model,
-	userMsg string,
-) ([]anthropicMsg, error) {
-	model, ok := requestedModel.(models.ClaudeFable51)
-	if !ok {
-		return nil, errors.New(
-			"internal error; model type assertion to models.ClaudeFable51 failed",
-		)
-	}
-
-	if len(model.ImageFile) > 0 && len(model.PdfFiles) > 0 {
-		return nil, errors.New(
-			"only image file or pdf files can be provided, not both",
-		)
-	}
-
-	if len(model.ImageFile) > 0 {
-		return handleMedia(userMsg, model.ImageFile, nil), nil
-	}
-
-	if len(model.PdfFiles) > 0 {
-		return handleMedia(userMsg, nil, model.PdfFiles), nil
-	}
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: userMsg,
-		},
-	}, nil
-}
-
-func handleMedia(
-	userMsg string,
-	imageFile map[models.AnthropicImageType]string,
-	pdfFiles []models.AnthropicPdf,
-) []anthropicMsg {
-	content := []any{}
-
-	if len(imageFile) > 0 {
-		for t, val := range imageFile {
-			mimeType := string(t)
-			if idx := strings.Index(mimeType, "#"); idx > 0 {
-				mimeType = mimeType[:idx]
-			}
-
-			content = append(content, anthropicMediaPayload{
-				Type: "image",
-				Source: mediaSource{
-					Type:      "base64",
-					MediaType: mimeType,
-					Data:      val,
-				},
-			})
-		}
-	}
-
-	if len(pdfFiles) > 0 {
-		for _, pdfFile := range pdfFiles {
-			content = append(content, anthropicMediaPayload{
-				Type: "document",
-				Source: mediaSource{
-					Type:      "base64",
-					MediaType: "application/pdf",
-					Data:      string(pdfFile),
-				},
-			})
-		}
-	}
-
-	content = append(content, anthropicTextPayload{
-		Type: "text",
-		Text: userMsg,
-	})
-
-	return []anthropicMsg{
-		{
-			Role:    "user",
-			Content: content,
-		},
-	}
-}
