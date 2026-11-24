@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -71,18 +72,22 @@ func convertSchemaToGenai(schema map[string]any) *genai.Schema {
 	return result
 }
 
-// buildThinkingConfig creates a ThinkingConfig based on ThinkBudget or ThinkingLevel
-// ThinkingLevel is for Gemini 3 models, ThinkBudget is for Gemini 2.5 models
-// They are mutually exclusive - using both will cause an API error for Gemini 3 models
-func buildThinkingConfig(budget models.ThinkBudget, level models.ThinkingLevel) *genai.ThinkingConfig {
-	// ThinkingLevel takes precedence if set (for Gemini 3 models)
+// Thinking budgets sent for Gemini 2.x ThinkBudget values on Vertex AI.
+// Each level halves the one above it, except low, which keeps a small budget
+// of 4096 tokens rather than turning thinking off.
+const (
+	vertexHighThinkingBudget   int32 = 24576
+	vertexMediumThinkingBudget int32 = 12288
+	vertexLowThinkingBudget    int32 = 4096
+)
+
+// buildThinkingConfig creates a ThinkingConfig from a ThinkingLevel (Gemini 3
+// and later) or a ThinkBudget (Gemini 2.x). The level takes precedence: the two
+// are mutually exclusive and Gemini 3 models reject a budget. includeThoughts
+// asks for thought summaries, returned in response.Completion.Thoughts.
+func buildThinkingConfig(budget models.ThinkBudget, level models.ThinkingLevel, includeThoughts bool) *genai.ThinkingConfig {
 	if level != "" {
-		config := &genai.ThinkingConfig{
-			IncludeThoughts: true,
-		}
-		// Convert models.ThinkingLevel (lowercase) to genai.ThinkingLevel (uppercase)
-		// Gemini 3 Pro supports: LOW, HIGH
-		// Gemini 3 Flash supports: MINIMAL, LOW, MEDIUM, HIGH
+		config := &genai.ThinkingConfig{IncludeThoughts: includeThoughts}
 		switch level {
 		case models.HighThinkingLevel:
 			config.ThinkingLevel = genai.ThinkingLevelHigh
@@ -101,28 +106,25 @@ func buildThinkingConfig(budget models.ThinkBudget, level models.ThinkingLevel) 
 		return config
 	}
 
-	// ThinkBudget is for Gemini 2.5 models
-	if budget == "" {
+	var budgetVal int32
+	switch budget {
+	case models.HighThinkBudget:
+		budgetVal = vertexHighThinkingBudget
+	case models.MediumThinkBudget:
+		budgetVal = vertexMediumThinkingBudget
+	case models.LowThinkBudget:
+		budgetVal = vertexLowThinkingBudget
+	default:
+		if includeThoughts {
+			return &genai.ThinkingConfig{IncludeThoughts: true}
+		}
 		return nil
 	}
 
-	config := &genai.ThinkingConfig{
-		IncludeThoughts: true,
+	return &genai.ThinkingConfig{
+		IncludeThoughts: includeThoughts,
+		ThinkingBudget:  &budgetVal,
 	}
-
-	switch budget {
-	case models.HighThinkBudget:
-		budgetVal := int32(24576)
-		config.ThinkingBudget = &budgetVal
-	case models.MediumThinkBudget:
-		budgetVal := int32(12288)
-		config.ThinkingBudget = &budgetVal
-	case models.LowThinkBudget:
-		budgetVal := int32(4096)
-		config.ThinkingBudget = &budgetVal
-	}
-
-	return config
 }
 
 // convertMediaResolution converts models.MediaResolution (lowercase) to genai.MediaResolution
@@ -553,7 +555,7 @@ func (v *VertexAI) doRequest(
 	}
 
 	// Add thinking configuration
-	if thinkingConfig := buildThinkingConfig(modelConfig.Thinking, modelConfig.ThinkingLevel); thinkingConfig != nil {
+	if thinkingConfig := buildThinkingConfig(modelConfig.Thinking, modelConfig.ThinkingLevel, req.IncludeThoughts); thinkingConfig != nil {
 		genConfig.ThinkingConfig = thinkingConfig
 	}
 
@@ -572,6 +574,15 @@ func (v *VertexAI) doRequest(
 		}
 	}
 
+	rawReq, err := json.Marshal(map[string]any{
+		"model":    req.Model.GetName(),
+		"contents": parts,
+		"config":   genConfig,
+	})
+	if err != nil {
+		return response.Completion{}, 0, fmt.Errorf("marshal vertex request: %w", err)
+	}
+
 	stream := v.vertexAIClient.Models.GenerateContentStream(
 		ctx,
 		req.Model.GetName(),
@@ -579,76 +590,130 @@ func (v *VertexAI) doRequest(
 		genConfig,
 	)
 
-	var fullContent strings.Builder
-	var usage response.Usage
-
-	now := time.Now()
-
+	var result vertexStreamResult
 	for streamPart, err := range stream {
 		if err != nil {
 			return response.Completion{}, 0, err
 		}
-		if len(streamPart.Candidates) == 0 &&
-			time.Since(now).Seconds() > 3.0 {
-			return response.Completion{}, 0, context.Canceled
-		}
-
-		// Vertex reports cumulative usage in UsageMetadata; the final
-		// chunk carries the complete counts and may have no content
-		// parts, so capture usage before the parts gate below.
-		if streamPart.UsageMetadata != nil &&
-			streamPart.UsageMetadata.TotalTokenCount > 0 {
-			usage = response.Usage{
-				PromptTokens: int(
-					streamPart.UsageMetadata.PromptTokenCount,
-				),
-				CompletionTokens: int(
-					streamPart.UsageMetadata.CandidatesTokenCount,
-				),
-				TotalTokens: int(
-					streamPart.UsageMetadata.TotalTokenCount,
-				),
-			}
-		}
-
-		if len(streamPart.Candidates) > 0 &&
-			len(streamPart.Candidates[0].Content.Parts) > 0 {
-			// Iterate through all parts to find text or image data
-			for _, part := range streamPart.Candidates[0].Content.Parts {
-				// Handle image data for image generation models
-				if part.InlineData != nil && len(part.InlineData.Data) > 0 {
-					imageData := base64.StdEncoding.EncodeToString(part.InlineData.Data)
-					_, err := fullContent.WriteString(imageData)
-					if err != nil {
-						return response.Completion{}, 0, err
-					}
-					if chunkHandler != nil {
-						if err := chunkHandler(imageData); err != nil {
-							return response.Completion{}, 0, err
-						}
-					}
-				} else if part.Text != "" && part.Text != "Analyzing" {
-					// Handle text responses
-					_, err := fullContent.WriteString(part.Text)
-					if err != nil {
-						return response.Completion{}, 0, err
-					}
-
-					if chunkHandler != nil {
-						if err := chunkHandler(part.Text); err != nil {
-							return response.Completion{}, 0, err
-						}
-					}
-				}
-			}
+		if err := result.add(streamPart, chunkHandler); err != nil {
+			return response.Completion{}, 0, err
 		}
 	}
 
+	res, err := result.completion()
+	if err != nil {
+		return response.Completion{}, 0, err
+	}
+	res.Model = req.Model.GetName()
+	res.RawRequest = rawReq
+	return res, 0, nil
+}
+
+// vertexStreamResult collects a streamed Vertex AI response.
+type vertexStreamResult struct {
+	content  strings.Builder
+	thoughts strings.Builder
+	mimeType string
+	usage    response.Usage
+	finish   genai.FinishReason
+	chunks   []*genai.GenerateContentResponse
+}
+
+// add applies one streamed chunk. Answer text and image data are passed to
+// chunkHandler; thought parts go to Thoughts and are not streamed.
+func (r *vertexStreamResult) add(
+	chunk *genai.GenerateContentResponse,
+	chunkHandler func(chunk string) error,
+) error {
+	if chunk == nil {
+		return nil
+	}
+	r.chunks = append(r.chunks, chunk)
+
+	// Vertex reports cumulative usage; the final chunk carries the complete
+	// counts and may have no content parts. candidatesTokenCount excludes
+	// thoughts, so they are added to CompletionTokens.
+	if u := chunk.UsageMetadata; u != nil && u.TotalTokenCount > 0 {
+		r.usage = response.Usage{
+			PromptTokens:      int(u.PromptTokenCount),
+			CompletionTokens:  int(u.CandidatesTokenCount + u.ThoughtsTokenCount),
+			TotalTokens:       int(u.TotalTokenCount),
+			CachedInputTokens: int(u.CachedContentTokenCount),
+			ReasoningTokens:   int(u.ThoughtsTokenCount),
+		}
+	}
+
+	if len(chunk.Candidates) == 0 || chunk.Candidates[0] == nil {
+		return nil
+	}
+	candidate := chunk.Candidates[0]
+	if candidate.FinishReason != "" {
+		r.finish = candidate.FinishReason
+	}
+	if candidate.Content == nil {
+		return nil
+	}
+
+	for _, part := range candidate.Content.Parts {
+		if part == nil {
+			continue
+		}
+		var text string
+		switch {
+		case part.Thought:
+			r.thoughts.WriteString(part.Text)
+			continue
+		case part.InlineData != nil && len(part.InlineData.Data) > 0:
+			text = base64.StdEncoding.EncodeToString(part.InlineData.Data)
+			r.mimeType = part.InlineData.MIMEType
+		case part.Text != "" && part.Text != "Analyzing":
+			text = part.Text
+		default:
+			continue
+		}
+		r.content.WriteString(text)
+		if chunkHandler != nil {
+			if err := chunkHandler(text); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// completion turns the collected stream into a response.
+func (r *vertexStreamResult) completion() (response.Completion, error) {
+	rawResp, err := json.Marshal(r.chunks)
+	if err != nil {
+		return response.Completion{}, fmt.Errorf("marshal vertex response chunks: %w", err)
+	}
 	return response.Completion{
-		Content: fullContent.String(),
-		Model:   req.Model.GetName(),
-		Usage:   usage,
-	}, 0, nil
+		Content:     r.content.String(),
+		Thoughts:    r.thoughts.String(),
+		Usage:       r.usage,
+		StopReason:  vertexStopReason(r.finish),
+		MimeType:    r.mimeType,
+		RawResponse: rawResp,
+	}, nil
+}
+
+// vertexStopReason normalizes a Vertex finish reason. Reasons not listed are
+// a normal stop.
+func vertexStopReason(reason genai.FinishReason) response.StopReason {
+	//exhaustive:ignore // the remaining reasons all map to a normal stop
+	switch reason {
+	case genai.FinishReasonMaxTokens:
+		return response.StopReasonMaxTokens
+	case genai.FinishReasonSafety,
+		genai.FinishReasonProhibitedContent,
+		genai.FinishReasonBlocklist,
+		genai.FinishReasonSPII,
+		genai.FinishReasonImageSafety,
+		genai.FinishReasonImageProhibitedContent:
+		return response.StopReasonContentFilter
+	default:
+		return response.StopReasonStop
+	}
 }
 
 func (v *VertexAI) tryWithBackup(
