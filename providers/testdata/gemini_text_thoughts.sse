@@ -1,0 +1,42 @@
+event: interaction.created
+data: {"interaction":{"id":"int_1","status":"in_progress","object":"interaction","model":"gemini-3.8-flash"},"event_type":"interaction.created"}
+
+event: step.start
+data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"Reading the question."}},"event_type":"step.delta"}
+
+event: step.delta
+data: {"index":0,"delta":{"type":"thought_signature","signature":"c2ln"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":0,"event_type":"step.stop"}
+
+event: step.start
+data: {"index":1,"step":{"type":"thought"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":1,"delta":{"type":"thought_summary","content":{"type":"text","text":"Choosing a greeting."}},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":1,"event_type":"step.stop"}
+
+event: step.start
+data: {"index":2,"step":{"type":"model_output"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":2,"delta":{"type":"text","text":"Hello"},"event_type":"step.delta"}
+
+event: step.delta
+data: {"index":2,"delta":{"type":"text","text":" there"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":2,"event_type":"step.stop"}
+
+event: interaction.completed
+data: {"interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":12,"total_output_tokens":5,"total_thought_tokens":30,"total_cached_tokens":4,"total_tokens":47}},"event_type":"interaction.completed"}
+
+event: done
+data: [DONE]
+

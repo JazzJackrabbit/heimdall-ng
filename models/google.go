@@ -33,6 +33,8 @@ const (
 	Gemini38FlashModel          = "gemini-3.8-flash"
 )
 
+// ThinkBudget is the thinking setting of Gemini 2.x model types. It is sent as
+// the matching ThinkingLevel (see Level).
 type ThinkBudget string
 
 const (
@@ -41,14 +43,38 @@ const (
 	LowThinkBudget    ThinkBudget = "thinking_budget.low"
 )
 
+// ThinkingLevel is how much a Gemini model thinks before it answers, sent as
+// generation_config.thinking_level. Support varies by model: Gemini 3.6 Flash
+// and Flash-Lite accept minimal through high, Gemini 3.8 Flash accepts low,
+// medium and high, and Gemini 3 Pro models accept low and high. A level the
+// model does not accept is rejected with a 400.
 type ThinkingLevel string
 
 const (
-	HighThinkingLevel ThinkingLevel = "high"
+	// MinimalThinkingLevel is accepted by Gemini 3.6 Flash and Flash-Lite.
+	MinimalThinkingLevel ThinkingLevel = "minimal"
+	LowThinkingLevel     ThinkingLevel = "low"
 	// MediumThinkingLevel is accepted by Gemini 3.5 Flash and later Flash models.
 	MediumThinkingLevel ThinkingLevel = "medium"
-	LowThinkingLevel    ThinkingLevel = "low"
+	HighThinkingLevel   ThinkingLevel = "high"
+	// XHighThinkingLevel is accepted by the Gemini 4 models that list it.
+	XHighThinkingLevel ThinkingLevel = "xhigh"
 )
+
+// Level maps a Gemini 2.x thinking budget onto the thinking level the
+// Interactions API takes. thinkingBudget is deprecated and is never sent.
+func (b ThinkBudget) Level() ThinkingLevel {
+	switch b {
+	case HighThinkBudget:
+		return HighThinkingLevel
+	case MediumThinkBudget:
+		return MediumThinkingLevel
+	case LowThinkBudget:
+		return LowThinkingLevel
+	default:
+		return ""
+	}
+}
 
 type MediaResolution string
 
@@ -58,6 +84,9 @@ const (
 	LowMediaResolution    MediaResolution = "low"
 )
 
+// GoogleTool lists tools by name, each with its configuration. The Interactions
+// API receives each entry as {"type": name, ...configuration}, so
+// GoogleSearchTool is sent as {"type": "google_search"}.
 type GoogleTool []map[string]map[string]any
 
 var GoogleSearchTool = map[string]map[string]any{
@@ -767,3 +796,254 @@ func (g Gemini31FlashImage) GetProvider() string {
 
 var _ Model = new(Gemini31FlashImage)
 var _ CostBreakdown = new(Gemini31FlashImage)
+
+// GeminiParams is what the Gemini provider sends for a model. Text models
+// leave the image fields empty, and image models leave Tools and
+// StructuredOutput empty.
+type GeminiParams struct {
+	Tools            GoogleTool
+	StructuredOutput map[string]any
+	PdfFiles         []GooglePdf
+	ImageFile        []GoogleImagePayload
+	Files            []GoogleFilePayload
+	ThinkingLevel    ThinkingLevel
+	MediaResolution  MediaResolution
+	// ImageOutput marks an image generation model.
+	ImageOutput bool
+	AspectRatio AspectRatio
+}
+
+// GeminiModel is implemented by every Gemini model type, by value and by
+// pointer.
+type GeminiModel interface {
+	Model
+	GetGeminiParams() GeminiParams
+}
+
+func (g Gemini20Flash) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.Thinking.Level(),
+	}
+}
+
+func (g Gemini20FlashLite) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.Thinking.Level(),
+	}
+}
+
+func (g Gemini25FlashPreview) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.Thinking.Level(),
+	}
+}
+
+func (g Gemini25FlashLite) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.Thinking.Level(),
+	}
+}
+
+func (g Gemini25ProPreview) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.Thinking.Level(),
+	}
+}
+
+func (g Gemini3ProPreview) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.ThinkingLevel,
+		MediaResolution:  g.MediaResolution,
+	}
+}
+
+func (g Gemini3FlashPreview) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.ThinkingLevel,
+		MediaResolution:  g.MediaResolution,
+	}
+}
+
+func (g Gemini31ProPreview) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.ThinkingLevel,
+		MediaResolution:  g.MediaResolution,
+	}
+}
+
+func (g Gemini31FlashLite) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.ThinkingLevel,
+		MediaResolution:  g.MediaResolution,
+	}
+}
+
+func (g Gemini35Flash) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.ThinkingLevel,
+		MediaResolution:  g.MediaResolution,
+	}
+}
+
+func (g Gemini35FlashLite) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.ThinkingLevel,
+		MediaResolution:  g.MediaResolution,
+	}
+}
+
+func (g Gemini36Flash) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.ThinkingLevel,
+		MediaResolution:  g.MediaResolution,
+	}
+}
+
+func (g Gemini37Flash) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.ThinkingLevel,
+		MediaResolution:  g.MediaResolution,
+	}
+}
+
+func (g Gemini38Flash) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		Tools:            g.Tools,
+		StructuredOutput: g.StructuredOutput,
+		PdfFiles:         g.PdfFiles,
+		ImageFile:        g.ImageFile,
+		Files:            g.Files,
+		ThinkingLevel:    g.ThinkingLevel,
+		MediaResolution:  g.MediaResolution,
+	}
+}
+
+func (g Gemini25FlashImage) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		PdfFiles:    g.PdfFiles,
+		ImageFile:   g.ImageFile,
+		Files:       g.Files,
+		ImageOutput: true,
+		AspectRatio: g.AspectRatio,
+	}
+}
+
+func (g Gemini31FlashImage) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		PdfFiles:    g.PdfFiles,
+		ImageFile:   g.ImageFile,
+		Files:       g.Files,
+		ImageOutput: true,
+		AspectRatio: g.AspectRatio,
+	}
+}
+
+func (g Gemini3ProImage) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		PdfFiles:        g.PdfFiles,
+		ImageFile:       g.ImageFile,
+		Files:           g.Files,
+		ThinkingLevel:   g.ThinkingLevel,
+		MediaResolution: g.MediaResolution,
+		ImageOutput:     true,
+		AspectRatio:     g.AspectRatio,
+	}
+}
+
+func (g Gemini3ProImagePreview) GetGeminiParams() GeminiParams {
+	return GeminiParams{
+		PdfFiles:        g.PdfFiles,
+		ImageFile:       g.ImageFile,
+		Files:           g.Files,
+		ThinkingLevel:   g.ThinkingLevel,
+		MediaResolution: g.MediaResolution,
+		ImageOutput:     true,
+		AspectRatio:     g.AspectRatio,
+	}
+}
+
+var (
+	_ GeminiModel = Gemini20Flash{}
+	_ GeminiModel = Gemini20FlashLite{}
+	_ GeminiModel = Gemini25FlashPreview{}
+	_ GeminiModel = Gemini25FlashLite{}
+	_ GeminiModel = Gemini25ProPreview{}
+	_ GeminiModel = Gemini3ProPreview{}
+	_ GeminiModel = Gemini3FlashPreview{}
+	_ GeminiModel = Gemini31ProPreview{}
+	_ GeminiModel = Gemini31FlashLite{}
+	_ GeminiModel = Gemini35Flash{}
+	_ GeminiModel = Gemini35FlashLite{}
+	_ GeminiModel = Gemini36Flash{}
+	_ GeminiModel = Gemini37Flash{}
+	_ GeminiModel = Gemini38Flash{}
+	_ GeminiModel = Gemini25FlashImage{}
+	_ GeminiModel = Gemini31FlashImage{}
+	_ GeminiModel = Gemini3ProImage{}
+	_ GeminiModel = Gemini3ProImagePreview{}
+)

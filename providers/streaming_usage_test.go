@@ -157,27 +157,3 @@ func TestOpenRouterStreamingUsageParsing(t *testing.T) {
 	assert.Equal(t, 6, res.Usage.CompletionTokens)
 	assert.Equal(t, 26, res.Usage.TotalTokens)
 }
-
-func TestGoogleStreamingUsageParsing(t *testing.T) {
-	// The final chunk deliberately finishes with MAX_TOKENS to verify that
-	// usage is captured regardless of finish reason.
-	body := `data: {"candidates":[{"content":{"parts":[{"text":"Hello"}],"role":"model"}}]}` + "\n\n" +
-		`data: {"candidates":[{"content":{"parts":[{"text":"!"}],"role":"model"},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}` + "\n\n"
-
-	server := sseServer(t, body)
-	original := googleBaseURL
-	googleBaseURL = server.URL + "/%s:streamGenerateContent?alt=sse&key=%s"
-	t.Cleanup(func() { googleBaseURL = original })
-
-	res, streamed := streamAndCollect(
-		t,
-		NewGoogle([]string{"test-key"}),
-		models.Gemini25FlashPreview{},
-	)
-
-	assert.Equal(t, "Hello!", res.Content)
-	assert.Equal(t, "Hello!", streamed)
-	assert.Equal(t, 10, res.Usage.PromptTokens)
-	assert.Equal(t, 5, res.Usage.CompletionTokens)
-	assert.Equal(t, 15, res.Usage.TotalTokens)
-}

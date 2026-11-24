@@ -1,0 +1,15 @@
+event: step.start
+data: {"index":0,"step":{"type":"model_output"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":0,"delta":{"type":"text","text":"Once upon a"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":0,"event_type":"step.stop"}
+
+event: interaction.completed
+data: {"interaction":{"id":"int_3","status":"incomplete","usage":{"total_input_tokens":8,"total_output_tokens":3,"total_tokens":11}},"event_type":"interaction.completed"}
+
+event: done
+data: [DONE]
+
