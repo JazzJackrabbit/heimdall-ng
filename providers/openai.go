@@ -894,33 +894,3 @@ func imageFileExtension(mimeType string) string {
 }
 
 var _ LLMProvider = new(Openai)
-
-func prepareBasicMessages(
-	request openAIRequest,
-	systemInst string,
-	userMsg string,
-	history []request.Message,
-) (openAIRequest, error) {
-	hisLen := len(history)
-	requestMessages := make([]requestMessage, hisLen+2)
-
-	for i := range history {
-		requestMessages[i] = requestMessage{
-			Role:    history[i].Role,
-			Content: history[i].Content,
-		}
-	}
-
-	requestMessages[hisLen] = requestMessage{
-		Role:    "system",
-		Content: systemInst,
-	}
-
-	requestMessages[hisLen+1] = requestMessage{
-		Role:    "user",
-		Content: userMsg,
-	}
-
-	request.Messages = requestMessages
-	return request, nil
-}

@@ -234,6 +234,10 @@ var _ CostBreakdown = new(Grok43)
 type Grok45 struct {
 	ImageFile        []GrokImagePayload
 	StructuredOutput map[string]any
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	// Reasoning cannot be turned off.
+	ReasoningEffort ReasoningEffort
 }
 
 func (g Grok45) EstimateCost(text string) float64 {
@@ -265,6 +269,10 @@ var _ CostBreakdown = new(Grok45)
 type Grok46 struct {
 	ImageFile        []GrokImagePayload
 	StructuredOutput map[string]any
+	// ReasoningEffort is sent as reasoning.effort. ReasoningEfforts lists the
+	// levels the model accepts, and an empty value uses the model's default.
+	// Reasoning cannot be turned off.
+	ReasoningEffort ReasoningEffort
 }
 
 func (g Grok46) EstimateCost(text string) float64 {
@@ -292,3 +300,96 @@ func (Grok46) GetProvider() string {
 
 var _ Model = new(Grok46)
 var _ CostBreakdown = new(Grok46)
+
+// GrokParams is what the Grok provider sends for a model. Fields a model type
+// does not have are left empty.
+type GrokParams struct {
+	ImageFile        []GrokImagePayload
+	StructuredOutput map[string]any
+	ReasoningEffort  ReasoningEffort
+}
+
+// GrokModel is implemented by every Grok model type. Grok45 and Grok46 also
+// implement ReasoningModel.
+type GrokModel interface {
+	Model
+	GetGrokParams() GrokParams
+}
+
+var (
+	grok45Efforts = []ReasoningEffort{ReasoningLow, ReasoningMedium, ReasoningHigh}
+	grok46Efforts = []ReasoningEffort{ReasoningLow, ReasoningMedium, ReasoningHigh, ReasoningXHigh}
+)
+
+func (m Grok2Vision) GetGrokParams() GrokParams {
+	return GrokParams{ImageFile: m.ImageFile, StructuredOutput: m.StructuredOutput}
+}
+
+var _ GrokModel = new(Grok2Vision)
+
+func (m Grok3) GetGrokParams() GrokParams {
+	return GrokParams{ImageFile: m.ImageFile, StructuredOutput: m.StructuredOutput}
+}
+
+var _ GrokModel = new(Grok3)
+
+func (m Grok3Mini) GetGrokParams() GrokParams {
+	return GrokParams{StructuredOutput: m.StructuredOutput}
+}
+
+var _ GrokModel = new(Grok3Mini)
+
+func (m Grok3Fast) GetGrokParams() GrokParams {
+	return GrokParams{ImageFile: m.ImageFile, StructuredOutput: m.StructuredOutput}
+}
+
+var _ GrokModel = new(Grok3Fast)
+
+func (m Grok3MiniFast) GetGrokParams() GrokParams {
+	return GrokParams{StructuredOutput: m.StructuredOutput}
+}
+
+var _ GrokModel = new(Grok3MiniFast)
+
+func (m Grok4) GetGrokParams() GrokParams {
+	return GrokParams{ImageFile: m.ImageFile, StructuredOutput: m.StructuredOutput}
+}
+
+var _ GrokModel = new(Grok4)
+
+func (m Grok4Fast) GetGrokParams() GrokParams {
+	return GrokParams{ImageFile: m.ImageFile, StructuredOutput: m.StructuredOutput}
+}
+
+var _ GrokModel = new(Grok4Fast)
+
+func (m Grok43) GetGrokParams() GrokParams {
+	return GrokParams{ImageFile: m.ImageFile, StructuredOutput: m.StructuredOutput}
+}
+
+var _ GrokModel = new(Grok43)
+
+func (m Grok45) GetGrokParams() GrokParams {
+	return GrokParams(m)
+}
+
+var _ GrokModel = new(Grok45)
+
+func (m Grok46) GetGrokParams() GrokParams {
+	return GrokParams(m)
+}
+
+var _ GrokModel = new(Grok46)
+
+func (Grok45) ReasoningEfforts() []ReasoningEffort { return grok45Efforts }
+
+func (Grok45) DefaultReasoningEffort() ReasoningEffort { return ReasoningHigh }
+
+func (Grok46) ReasoningEfforts() []ReasoningEffort { return grok46Efforts }
+
+func (Grok46) DefaultReasoningEffort() ReasoningEffort { return ReasoningHigh }
+
+var (
+	_ ReasoningModel = new(Grok45)
+	_ ReasoningModel = new(Grok46)
+)

@@ -1,17 +1,9 @@
 package providers
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/binary"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/JazzJackrabbit/heimdall-ng/models"
@@ -42,157 +34,53 @@ func (g Grok) doRequest(
 	chunkHandler func(chunk string) error,
 	key string,
 ) (response.Completion, int, error) {
-	model := req.Model.GetName()
-
-	grokRequest := openAIRequest{
-		Model:         model,
-		Stream:        true,
-		StreamOptions: streamOptions{IncludeUsage: true},
-		Temperature:   1.0,
-	}
-
-	var structuredOutput map[string]any
-	switch m := req.Model.(type) {
-	case models.Grok2Vision: //nolint:staticcheck // backward compatibility
-		structuredOutput = m.StructuredOutput
-	case models.Grok3: //nolint:staticcheck // backward compatibility
-		structuredOutput = m.StructuredOutput
-	case models.Grok3Mini: //nolint:staticcheck // backward compatibility
-		structuredOutput = m.StructuredOutput
-	case models.Grok3Fast: //nolint:staticcheck // backward compatibility
-		structuredOutput = m.StructuredOutput
-	case models.Grok3MiniFast: //nolint:staticcheck // backward compatibility
-		structuredOutput = m.StructuredOutput
-	case models.Grok4: //nolint:staticcheck // backward compatibility
-		structuredOutput = m.StructuredOutput
-	case models.Grok4Fast: //nolint:staticcheck // backward compatibility
-		structuredOutput = m.StructuredOutput
-	case models.Grok43:
-		structuredOutput = m.StructuredOutput
-	case models.Grok45:
-		structuredOutput = m.StructuredOutput
-	case models.Grok46:
-		structuredOutput = m.StructuredOutput
-	}
-
-	if len(structuredOutput) > 0 {
-		grokRequest.ResponseFormat = map[string]any{
-			"type":        "json_schema",
-			"json_schema": structuredOutput,
-		}
-	}
-
-	request, err := prepareGrokRequest(
-		grokRequest,
-		req.Model,
-		req.SystemMessage,
-		req.UserMessage,
-		req.History,
+	return doResponsesRequest(
+		ctx,
+		client,
+		"grok",
+		grokBaseURL,
+		key,
+		grokResponsesCall(req),
+		req.Model.GetName(),
+		chunkHandler,
 	)
-	if err != nil {
-		return response.Completion{}, 0, err
-	}
+}
 
-	body, err := json.Marshal(request)
-	if err != nil {
-		return response.Completion{}, 0, err
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, "POST",
-		fmt.Sprintf("%s/chat/completions", grokBaseURL),
-		bytes.NewReader(body))
-	if err != nil {
-		return response.Completion{}, 0, fmt.Errorf(
-			"create request: %w",
-			err,
-		)
-	}
-
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Authorization", "Bearer "+key)
-
-	resp, err := client.Do(httpReq) //nolint:gosec // URL is a known API endpoint
-	if err != nil {
-		return response.Completion{}, 0, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return response.Completion{}, resp.StatusCode, errors.New(
-			"received non-200 status code",
-		)
-	}
-
-	reader := bufio.NewReader(resp.Body)
-	var fullContent strings.Builder
-	var usage response.Usage
-	var rawEvents []json.RawMessage
-	chunks := 0
-	now := time.Now()
-
-	for {
-		if chunks == 0 && time.Since(now).Seconds() > 3.0 {
-			return response.Completion{}, 0, context.Canceled
-		}
-		line, err := reader.ReadString('\n')
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return response.Completion{}, 0, fmt.Errorf(
-				"read line: %w",
-				err,
-			)
-		}
-
-		line = strings.TrimPrefix(line, "data: ")
-		line = strings.TrimSpace(line)
-		if line == "" || line == "[DONE]" {
-			continue
-		}
-
-		var chunk openAIChunk
-		if err := json.Unmarshal([]byte(line), &chunk); err != nil {
-			return response.Completion{}, 0, fmt.Errorf(
-				"unmarshal chunk: %w",
-				err,
-			)
-		}
-
-		rawEvents = append(rawEvents, json.RawMessage(line))
-
-		if len(chunk.Choices) > 0 {
-			fullContent.WriteString(chunk.Choices[0].Delta.Content)
-
-			if chunkHandler != nil {
-				if err := chunkHandler(chunk.Choices[0].Delta.Content); err != nil {
-					return response.Completion{}, 0, err
-				}
-			}
-		}
-
-		chunks++
-		if chunk.Usage.TotalTokens != 0 {
-			usage = response.Usage{
-				PromptTokens:     chunk.Usage.PromptTokens,
-				CompletionTokens: chunk.Usage.CompletionTokens,
-				TotalTokens:      chunk.Usage.TotalTokens,
-			}
-		}
-	}
-
-	rawResp, err := json.Marshal(rawEvents)
-	if err != nil {
-		return response.Completion{}, 0, fmt.Errorf("marshal raw response events: %w", err)
-	}
-
-	return response.Completion{
-		Content:     fullContent.String(),
+// grokResponsesCall maps a request for a Grok model onto a Responses API
+// call. Grok reasons on every request; ReasoningEffort only sets how much.
+func grokResponsesCall(req request.Completion) responsesCall {
+	call := responsesCall{
 		Model:       req.Model.GetName(),
-		Usage:       usage,
-		RawRequest:  body,
-		RawResponse: rawResp,
-	}, 0, nil
+		System:      req.SystemMessage,
+		History:     req.History,
+		User:        req.UserMessage,
+		Temperature: req.Temperature,
+		TopP:        req.TopP,
+	}
+
+	m, ok := req.Model.(models.GrokModel)
+	if !ok {
+		return call
+	}
+	params := m.GetGrokParams()
+
+	call.Schema = params.StructuredOutput
+	for _, img := range params.ImageFile {
+		call.Images = append(call.Images, responsesImage{URL: img.URL, Detail: img.Detail})
+	}
+	if rm, isReasoning := req.Model.(models.ReasoningModel); isReasoning {
+		call.Effort = supportedEffort(rm, params.ReasoningEffort)
+		call.Summary = req.IncludeThoughts
+	}
+
+	return call
+}
+
+func grokEffortOf(m models.Model) models.ReasoningEffort {
+	if gm, ok := m.(models.GrokModel); ok {
+		return gm.GetGrokParams().ReasoningEffort
+	}
+	return ""
 }
 
 func (g Grok) tryWithBackup(
@@ -260,20 +148,7 @@ func (g Grok) tryWithBackup(
 
 			lastErr = err
 
-			backoff := min(initialBackoff*time.Duration(
-				1<<attempt,
-			), maxBackoff)
-
-			var randomBytes [8]byte
-			var jitter time.Duration
-			if _, err := rand.Read(randomBytes[:]); err != nil {
-				jitter = backoff
-			} else {
-				randFloat := float64(binary.LittleEndian.Uint64(randomBytes[:])) / (1 << 64)
-				jitter = time.Duration(float64(backoff) * (0.8 + 0.4*randFloat))
-			}
-
-			timer := time.NewTimer(jitter)
+			timer := time.NewTimer(retryDelay(err, attempt, initialBackoff, maxBackoff))
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -318,6 +193,7 @@ func (g Grok) CompleteResponse(
 	if requestLog != nil {
 		reqLog = requestLog
 	}
+	logUnsupportedEffort(reqLog, req.Model, grokEffortOf(req.Model))
 
 	for i, key := range g.apiKeys {
 		reqLog.Events = append(reqLog.Events, response.Event{
@@ -373,6 +249,7 @@ func (g Grok) StreamResponse(
 	if requestLog != nil {
 		reqLog = requestLog
 	}
+	logUnsupportedEffort(reqLog, req.Model, grokEffortOf(req.Model))
 
 	for i, key := range g.apiKeys {
 		reqLog.Events = append(reqLog.Events, response.Event{
@@ -397,105 +274,6 @@ func (g Grok) StreamResponse(
 	}
 
 	return g.tryWithBackup(ctx, req, client, chunkHandler, reqLog)
-}
-
-func prepareGrokRequest(
-	request openAIRequest,
-	requestedModel models.Model,
-	systemInst string,
-	userMsg string,
-	history []request.Message,
-) (openAIRequest, error) {
-	switch m := requestedModel.(type) {
-	case *models.Grok2Vision: //nolint:staticcheck // backward compatibility
-		return prepareGrokVisionRequest(request, m.ImageFile, systemInst, userMsg, history)
-	case *models.Grok3: //nolint:staticcheck // backward compatibility
-		return prepareGrokVisionRequest(request, m.ImageFile, systemInst, userMsg, history)
-	case *models.Grok3Fast: //nolint:staticcheck // backward compatibility
-		return prepareGrokVisionRequest(request, m.ImageFile, systemInst, userMsg, history)
-	case *models.Grok4: //nolint:staticcheck // backward compatibility
-		return prepareGrokVisionRequest(request, m.ImageFile, systemInst, userMsg, history)
-	case *models.Grok4Fast: //nolint:staticcheck // backward compatibility
-		return prepareGrokVisionRequest(request, m.ImageFile, systemInst, userMsg, history)
-	case *models.Grok43:
-		return prepareGrokVisionRequest(request, m.ImageFile, systemInst, userMsg, history)
-	case *models.Grok45:
-		return prepareGrokVisionRequest(request, m.ImageFile, systemInst, userMsg, history)
-	case *models.Grok46:
-		return prepareGrokVisionRequest(request, m.ImageFile, systemInst, userMsg, history)
-	default:
-		return prepareBasicMessages(request, systemInst, userMsg, history)
-	}
-}
-
-func prepareGrokVisionRequest(
-	request openAIRequest,
-	imageFiles []models.GrokImagePayload,
-	systemInst string,
-	userMsg string,
-	history []request.Message,
-) (openAIRequest, error) {
-	reqMsgWithImage := []requestMessageWithImage{}
-
-	for _, his := range history {
-		reqMsgWithImage = append(reqMsgWithImage, requestMessageWithImage{
-			Role: his.Role,
-			Content: []any{
-				fileInputMessage{
-					Type: "text",
-					Text: his.Content,
-				},
-			},
-		})
-	}
-
-	if systemInst != "" {
-		reqMsgWithImage = append(reqMsgWithImage, requestMessageWithImage{
-			Role: "system",
-			Content: []any{
-				fileInputMessage{
-					Type: "text",
-					Text: systemInst,
-				},
-			},
-		})
-	}
-
-	lastIndex := len(reqMsgWithImage)
-	reqMsgWithImage = append(reqMsgWithImage, requestMessageWithImage{
-		Role:    "user",
-		Content: []any{},
-	})
-
-	for _, img := range imageFiles {
-		detail := "auto"
-		if img.Detail != "" {
-			detail = img.Detail
-		}
-
-		ii := imageInput{
-			Type: "image_url",
-			ImageURL: imageURL{
-				URL:    img.URL,
-				Detail: detail,
-			},
-		}
-		reqMsgWithImage[lastIndex].Content = append(
-			reqMsgWithImage[lastIndex].Content,
-			ii,
-		)
-	}
-
-	reqMsgWithImage[lastIndex].Content = append(
-		reqMsgWithImage[lastIndex].Content,
-		fileInputMessage{
-			Type: "text",
-			Text: userMsg,
-		},
-	)
-
-	request.Messages = reqMsgWithImage
-	return request, nil
 }
 
 var _ LLMProvider = new(Grok)
