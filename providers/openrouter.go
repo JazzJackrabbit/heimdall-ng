@@ -1,7 +1,6 @@
 package providers
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -21,26 +20,83 @@ import (
 
 var openRouterBaseURL = "https://openrouter.ai/api/v1"
 
+type openRouterReasoning struct {
+	Effort    string `json:"effort,omitempty"`
+	MaxTokens int    `json:"max_tokens,omitempty"`
+	Exclude   bool   `json:"exclude"`
+}
+
 type openRouterRequest struct {
-	Model          string         `json:"model"`
-	Messages       any            `json:"messages"`
-	Stream         bool           `json:"stream"`
-	StreamOptions  streamOptions  `json:"stream_options"`
-	Temperature    float32        `json:"temperature,omitempty"`
-	ResponseFormat map[string]any `json:"response_format,omitempty"`
+	Model          string               `json:"model"`
+	Messages       any                  `json:"messages"`
+	Stream         bool                 `json:"stream"`
+	StreamOptions  compatStreamOptions  `json:"stream_options"`
+	Temperature    float32              `json:"temperature,omitempty"`
+	TopP           float32              `json:"top_p,omitempty"`
+	Reasoning      *openRouterReasoning `json:"reasoning,omitempty"`
+	ResponseFormat map[string]any       `json:"response_format,omitempty"`
 }
 
 type openRouterChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content string `json:"content"`
+			Content   string `json:"content"`
+			Reasoning string `json:"reasoning"`
 		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage"`
+	Usage *compatUsage `json:"usage"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+type openRouterMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+type openRouterMessageParts struct {
+	Role    string `json:"role"`
+	Content []any  `json:"content"`
+}
+
+type openRouterTextPart struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type openRouterImageURL struct {
+	URL    string `json:"url"`
+	Detail string `json:"detail"`
+}
+
+type openRouterImagePart struct {
+	Type     string             `json:"type"`
+	ImageURL openRouterImageURL `json:"image_url"`
+}
+
+type openRouterFile struct {
+	Filename string `json:"filename"`
+	FileData string `json:"file_data"`
+}
+
+type openRouterFilePart struct {
+	Type string         `json:"type"`
+	File openRouterFile `json:"file"`
+}
+
+// openRouterReasoningFor builds the reasoning object, or nil when the model
+// sets no reasoning option. Effort wins over a token budget, since OpenRouter
+// takes only one of them.
+func openRouterReasoningFor(model models.OpenRouterModel, includeThoughts bool) *openRouterReasoning {
+	switch {
+	case model.ReasoningEffort != "":
+		return &openRouterReasoning{Effort: string(model.ReasoningEffort), Exclude: !includeThoughts}
+	case model.ReasoningMaxTokens > 0:
+		return &openRouterReasoning{MaxTokens: model.ReasoningMaxTokens, Exclude: !includeThoughts}
+	}
+	return nil
 }
 
 type OpenRouter struct {
@@ -72,8 +128,10 @@ func (or OpenRouter) doRequest(
 	openRouterReq := openRouterRequest{
 		Model:         model.ModelName,
 		Stream:        true,
-		StreamOptions: streamOptions{IncludeUsage: true},
-		Temperature:   1.0,
+		StreamOptions: compatStreamOptions{IncludeUsage: true},
+		Temperature:   req.Temperature,
+		TopP:          req.TopP,
+		Reasoning:     openRouterReasoningFor(model, req.IncludeThoughts),
 	}
 
 	if len(model.StructuredOutput) > 0 {
@@ -121,56 +179,52 @@ func (or OpenRouter) doRequest(
 			"received status code %d: %s", resp.StatusCode, string(bodyBytes))
 	}
 
-	reader := bufio.NewReader(resp.Body)
 	var fullContent strings.Builder
+	var thoughts strings.Builder
 	var usage response.Usage
 	var rawEvents []json.RawMessage
-	chunks := 0
-	now := time.Now()
+	var stopReason response.StopReason
 
-	for {
-		if chunks == 0 && time.Since(now).Seconds() > 3.0 {
-			return response.Completion{}, 0, context.Canceled
-		}
-		line, err := reader.ReadString('\n')
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return response.Completion{}, 0, fmt.Errorf("read line: %w", err)
-		}
-
-		line = strings.TrimPrefix(line, "data: ")
-		line = strings.TrimSpace(line)
-		if line == "" || line == "[DONE]" {
-			continue
-		}
-
+	err = readSSE(resp.Body, func(e sseEvent) error {
 		var chunk openRouterChunk
-		if err := json.Unmarshal([]byte(line), &chunk); err != nil {
-			continue
+		if err := json.Unmarshal(e.Data, &chunk); err != nil {
+			return fmt.Errorf("unmarshal chunk: %w", err)
+		}
+		if chunk.Error != nil {
+			return errOpenRouterStream{chunk.Error.Message}
 		}
 
-		rawEvents = append(rawEvents, json.RawMessage(line))
+		rawEvents = append(rawEvents, json.RawMessage(e.Data))
 
 		if len(chunk.Choices) > 0 {
-			fullContent.WriteString(chunk.Choices[0].Delta.Content)
-
-			if chunkHandler != nil {
-				if err := chunkHandler(chunk.Choices[0].Delta.Content); err != nil {
-					return response.Completion{}, 0, err
+			choice := chunk.Choices[0]
+			thoughts.WriteString(choice.Delta.Reasoning)
+			if reason := compatStopReason(choice.FinishReason); reason != "" {
+				stopReason = reason
+			}
+			if choice.Delta.Content != "" {
+				fullContent.WriteString(choice.Delta.Content)
+				if chunkHandler != nil {
+					if err := chunkHandler(choice.Delta.Content); err != nil {
+						return err
+					}
 				}
 			}
 		}
 
-		chunks++
-		if chunk.Usage.TotalTokens != 0 {
-			usage = response.Usage{
-				PromptTokens:     chunk.Usage.PromptTokens,
-				CompletionTokens: chunk.Usage.CompletionTokens,
-				TotalTokens:      chunk.Usage.TotalTokens,
-			}
+		if chunk.Usage != nil && chunk.Usage.TotalTokens != 0 {
+			usage = chunk.Usage.toUsage()
 		}
+		return nil
+	})
+	if err != nil {
+		var streamErr errOpenRouterStream
+		if errors.As(err, &streamErr) {
+			// Errors reported after the 200 are treated as server errors and
+			// retried.
+			return response.Completion{}, http.StatusBadGateway, err
+		}
+		return response.Completion{}, 0, err
 	}
 
 	rawResp, err := json.Marshal(rawEvents)
@@ -180,11 +234,22 @@ func (or OpenRouter) doRequest(
 
 	return response.Completion{
 		Content:     fullContent.String(),
+		Thoughts:    thoughts.String(),
 		Model:       model.ModelName,
 		Usage:       usage,
+		StopReason:  stopReason,
 		RawRequest:  body,
 		RawResponse: rawResp,
 	}, 0, nil
+}
+
+// errOpenRouterStream is an error OpenRouter reported inside the stream.
+type errOpenRouterStream struct {
+	message string
+}
+
+func (e errOpenRouterStream) Error() string {
+	return "openrouter stream error: " + e.message
 }
 
 func (or OpenRouter) tryWithBackup(
@@ -376,22 +441,22 @@ func prepareOpenRouterRequestWithImage(
 	userMsg string,
 	history []request.Message,
 ) (openRouterRequest, error) {
-	reqMsgWithImage := []requestMessageWithImage{}
+	reqMsgWithImage := []openRouterMessageParts{}
 
 	if systemInst != "" {
-		reqMsgWithImage = append(reqMsgWithImage, requestMessageWithImage{
+		reqMsgWithImage = append(reqMsgWithImage, openRouterMessageParts{
 			Role: "system",
 			Content: []any{
-				fileInputMessage{Type: "text", Text: systemInst},
+				openRouterTextPart{Type: "text", Text: systemInst},
 			},
 		})
 	}
 
 	for _, his := range history {
-		reqMsgWithImage = append(reqMsgWithImage, requestMessageWithImage{
+		reqMsgWithImage = append(reqMsgWithImage, openRouterMessageParts{
 			Role: his.Role,
 			Content: []any{
-				fileInputMessage{Type: "text", Text: his.Content},
+				openRouterTextPart{Type: "text", Text: his.Content},
 			},
 		})
 	}
@@ -402,7 +467,7 @@ func prepareOpenRouterRequestWithImage(
 	}
 
 	if len(reqMsgWithImage) == 0 || reqMsgWithImage[lastIndex].Role != "user" {
-		reqMsgWithImage = append(reqMsgWithImage, requestMessageWithImage{
+		reqMsgWithImage = append(reqMsgWithImage, openRouterMessageParts{
 			Role:    "user",
 			Content: []any{},
 		})
@@ -415,9 +480,9 @@ func prepareOpenRouterRequestWithImage(
 			detail = img.Detail
 		}
 
-		ii := imageInput{
+		ii := openRouterImagePart{
 			Type: "image_url",
-			ImageURL: imageURL{
+			ImageURL: openRouterImageURL{
 				URL:    img.Url,
 				Detail: detail,
 			},
@@ -426,7 +491,7 @@ func prepareOpenRouterRequestWithImage(
 	}
 
 	reqMsgWithImage[lastIndex].Content = append(reqMsgWithImage[lastIndex].Content,
-		fileInputMessage{Type: "text", Text: userMsg})
+		openRouterTextPart{Type: "text", Text: userMsg})
 
 	req.Messages = reqMsgWithImage
 	return req, nil
@@ -439,22 +504,22 @@ func prepareOpenRouterRequestWithPdf(
 	userMsg string,
 	history []request.Message,
 ) (openRouterRequest, error) {
-	reqMsgWithFile := []requestMessageWithFile{}
+	reqMsgWithFile := []openRouterMessageParts{}
 
 	if systemInst != "" {
-		reqMsgWithFile = append(reqMsgWithFile, requestMessageWithFile{
+		reqMsgWithFile = append(reqMsgWithFile, openRouterMessageParts{
 			Role: "system",
 			Content: []any{
-				fileInputMessage{Type: "text", Text: systemInst},
+				openRouterTextPart{Type: "text", Text: systemInst},
 			},
 		})
 	}
 
 	for _, his := range history {
-		reqMsgWithFile = append(reqMsgWithFile, requestMessageWithFile{
+		reqMsgWithFile = append(reqMsgWithFile, openRouterMessageParts{
 			Role: his.Role,
 			Content: []any{
-				fileInputMessage{Type: "text", Text: his.Content},
+				openRouterTextPart{Type: "text", Text: his.Content},
 			},
 		})
 	}
@@ -465,7 +530,7 @@ func prepareOpenRouterRequestWithPdf(
 	}
 
 	if len(reqMsgWithFile) == 0 || reqMsgWithFile[lastIndex].Role != "user" {
-		reqMsgWithFile = append(reqMsgWithFile, requestMessageWithFile{
+		reqMsgWithFile = append(reqMsgWithFile, openRouterMessageParts{
 			Role:    "user",
 			Content: []any{},
 		})
@@ -479,9 +544,9 @@ func prepareOpenRouterRequestWithPdf(
 		fileData = data
 	}
 
-	fi := fileInput{
+	fi := openRouterFilePart{
 		Type: "file",
-		File: file{
+		File: openRouterFile{
 			Filename: filename,
 			FileData: fileData,
 		},
@@ -489,7 +554,7 @@ func prepareOpenRouterRequestWithPdf(
 	reqMsgWithFile[lastIndex].Content = append(reqMsgWithFile[lastIndex].Content, fi)
 
 	reqMsgWithFile[lastIndex].Content = append(reqMsgWithFile[lastIndex].Content,
-		fileInputMessage{Type: "text", Text: userMsg})
+		openRouterTextPart{Type: "text", Text: userMsg})
 
 	req.Messages = reqMsgWithFile
 	return req, nil
@@ -506,23 +571,23 @@ func prepareOpenRouterBasicMessages(
 	if systemInst == "" {
 		capacity = hisLen + 1
 	}
-	requestMessages := make([]requestMessage, 0, capacity)
+	requestMessages := make([]openRouterMessage, 0, capacity)
 
 	if systemInst != "" {
-		requestMessages = append(requestMessages, requestMessage{
+		requestMessages = append(requestMessages, openRouterMessage{
 			Role:    "system",
 			Content: systemInst,
 		})
 	}
 
 	for i := range history {
-		requestMessages = append(requestMessages, requestMessage{
+		requestMessages = append(requestMessages, openRouterMessage{
 			Role:    history[i].Role,
 			Content: history[i].Content,
 		})
 	}
 
-	requestMessages = append(requestMessages, requestMessage{
+	requestMessages = append(requestMessages, openRouterMessage{
 		Role:    "user",
 		Content: userMsg,
 	})

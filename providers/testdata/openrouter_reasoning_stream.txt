@@ -1,0 +1,14 @@
+: OPENROUTER PROCESSING
+
+data: {"id":"gen-1","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"Think "}}]}
+
+data: {"id":"gen-1","choices":[{"index":0,"delta":{"content":"","reasoning":"first."}}]}
+
+data: {"id":"gen-1","choices":[{"index":0,"delta":{"content":"Hello"}}]}
+
+data: {"id":"gen-1","choices":[{"index":0,"delta":{"content":" there"},"finish_reason":"length"}]}
+
+data: {"id":"gen-1","choices":[],"usage":{"prompt_tokens":200,"completion_tokens":50,"total_tokens":250,"cost":0.00123,"is_byok":false,"prompt_tokens_details":{"cached_tokens":150,"cache_write_tokens":20},"completion_tokens_details":{"reasoning_tokens":30}}}
+
+data: [DONE]
+
