@@ -13,7 +13,8 @@ Heimdall is a Go library that sends LLM requests through one interface to OpenAI
 - Fallback models across providers and API key failover within a provider
 - PDF, image and file inputs
 - JSON structured output
-- Token usage and a per-request event log on every response
+- Reasoning effort and readable reasoning text across providers
+- Token usage with cached and reasoning tokens, provider-reported cost, the stop reason and a per-request event log on every response
 - Typed model definitions with per-model options and pricing
 
 ## Installation
@@ -69,16 +70,20 @@ func main() {
 
 Each provider is created with a list of API keys, which it tries in order. Register the providers you need with `heimdall.New`. A model is routed to the provider it belongs to, and models whose provider is not registered are skipped. The timeout passed to `heimdall.New` applies to each HTTP request, including the whole streamed response.
 
-| Provider | Constructor | Model types |
-| --- | --- | --- |
-| OpenAI | `providers.NewOpenAI(keys)` | `models.GPT*` |
-| Anthropic | `providers.NewAnthropic(keys)` | `models.Claude*` |
-| Google Gemini | `providers.NewGoogle(keys)` | `models.Gemini*` |
-| Vertex AI | `providers.NewVertexAI(ctx, projectID, location, credentialsJSON)` | `models.VertexGemini*` |
-| xAI Grok | `providers.NewGrok(keys)` | `models.Grok*` |
-| Perplexity | `providers.NewPerplexity(keys)` | `models.Sonar*` |
-| OpenRouter | `providers.NewOpenRouter(keys)` | `models.OpenRouterModel{ModelName: "..."}` |
-| ai& | `providers.NewAIAnd(keys)` | `models.AIAnd*` |
+| Provider | Constructor | Model types | API |
+| --- | --- | --- | --- |
+| OpenAI | `providers.NewOpenAI(keys)` | `models.GPT*` | Responses (`/v1/responses`), Images for `GPTImage2` |
+| Anthropic | `providers.NewAnthropic(keys)` | `models.Claude*` | Messages, version `2026-10-21` |
+| Google Gemini | `providers.NewGoogle(keys)` | `models.Gemini*` | Interactions (`/v1beta/interactions`) |
+| Vertex AI | `providers.NewVertexAI(ctx, projectID, location, credentialsJSON)` | `models.VertexGemini*` | Gen AI SDK |
+| xAI Grok | `providers.NewGrok(keys)` | `models.Grok*` | Responses (`/v1/responses`) |
+| Perplexity | `providers.NewPerplexity(keys)` | `models.Sonar*` | Agent (`/v1/agent`) |
+| OpenRouter | `providers.NewOpenRouter(keys)` | `models.OpenRouterModel{ModelName: "..."}` | Chat Completions |
+| ai& | `providers.NewAIAnd(keys)` | `models.AIAnd*` | Chat Completions |
+
+Requests are stateless: heimdall sends `store: false` to OpenAI, xAI and Gemini and passes the full history on every call.
+
+Perplexity's Agent API has no Sonar model ids. `Sonar` runs `perplexity/sonar` with the `web_search` tool, `SonarPro` runs the `fast` effort preset and `SonarReasoningPro` runs the `low` preset.
 
 Vertex AI authenticates with a service account key instead of API keys:
 
@@ -96,15 +101,61 @@ if err != nil {
 
 ### Model options
 
-Options specific to a model are fields on its type, for example `MaxOutputTokens` on Claude 4.6 and later models (4096 when unset) and `ThinkingLevel` on Gemini 3 text models. The [models package reference](https://pkg.go.dev/github.com/JazzJackrabbit/heimdall-ng/models) lists the fields of each type.
+Options specific to a model are fields on its type, for example `MaxOutputTokens` on Claude 4.6 and later models (4096 when unset), `Verbosity` on GPT-5 and later models and `ThinkingLevel` on Gemini models. The [models package reference](https://pkg.go.dev/github.com/JazzJackrabbit/heimdall-ng/models) lists the fields of each type.
 
 ```go
 model := models.Claude5Sonnet{MaxOutputTokens: 16000}
 ```
 
-`Temperature` and `TopP` on the request are sent to Anthropic models that accept them. Other providers ignore them.
+`Temperature` and `TopP` on the request are sent only to models that accept sampling parameters: GPT-4o, GPT-4.1, the `chat-latest` models, GPT-5.1 and later at reasoning effort `none`, OpenRouter and ai&. Anthropic, Gemini, Grok and Perplexity models never receive them.
 
 Model types that implement `models.CostBreakdown` report their input and output prices per million tokens.
+
+### Reasoning
+
+Models that take a reasoning level implement `models.ReasoningModel`. `ReasoningEfforts` lists the accepted values of `models.ReasoningEffort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`) and `DefaultReasoningEffort` names the level the provider applies when none is sent. A level the model does not list is dropped before the request is sent and noted in `RequestLog`.
+
+| Provider | Field | Sent as |
+| --- | --- | --- |
+| OpenAI | `ReasoningEffort` on GPT-5 and later | `reasoning.effort` |
+| Anthropic | `Effort` on Claude Opus 4.5 and Claude 4.6 and later | `output_config.effort` |
+| Gemini | `ThinkingLevel` (`Thinking` on Gemini 2.x) | `generation_config.thinking_level` |
+| xAI Grok | `ReasoningEffort` on Grok 4.5 and 4.6 | `reasoning.effort` |
+| OpenRouter | `ReasoningEffort` or `ReasoningMaxTokens` | `reasoning` |
+| ai& | `ReasoningEffort` | `reasoning_effort` |
+
+Claude 4.6 and later models also take `Thinking`, either `models.AnthropicThinkingAdaptive` or `models.AnthropicThinkingDisabled`. Claude Opus 5.5 and the Fable models cannot turn thinking off, and Claude Opus 5 cannot at `xhigh` or `max`. In those cases `Thinking` is dropped and noted in `RequestLog`.
+
+```go
+req := request.Completion{
+	Model: models.Claude55Opus{Effort: models.ReasoningHigh},
+	Fallback: []models.Model{
+		models.GPT6Sol{ReasoningEffort: models.ReasoningHigh},
+		models.Gemini38Flash{ThinkingLevel: models.HighThinkingLevel},
+	},
+	UserMessage:     "Plan a three-day trip to Kyoto.",
+	IncludeThoughts: true,
+}
+```
+
+Set `IncludeThoughts` on the request to receive readable reasoning in `Thoughts`. heimdall asks for reasoning summaries from OpenAI, Anthropic, Gemini and xAI. OpenRouter and ai& return reasoning text when the model produces it. Reasoning text is never passed to the stream handler.
+
+### Usage, cost and stop reason
+
+`Usage` reports `PromptTokens`, `CompletionTokens` and `TotalTokens` for every provider. `PromptTokens` includes cached input and `CompletionTokens` includes reasoning. The parts are broken out where the provider reports them:
+
+- `CachedInputTokens`: input read from the prompt cache
+- `CacheWriteTokens`: input written to the prompt cache (Anthropic, OpenRouter, Perplexity)
+- `ReasoningTokens`: output spent on reasoning
+- `CostUSD`: the cost the provider reported (OpenRouter, Perplexity), otherwise 0
+
+`StopReason` is `response.StopReasonStop`, `StopReasonMaxTokens`, `StopReasonRefusal` or `StopReasonContentFilter`. Check it before parsing structured output, since a refusal or a cut-off answer may not match the schema.
+
+Perplexity answers also carry `Citations`, the URL and title of each source the answer used.
+
+### Prompt caching
+
+OpenAI, Gemini, xAI and OpenRouter cache repeated prompt prefixes automatically. Anthropic caches only when asked: set `CachePrompt` on the request and heimdall sends a top-level `cache_control` block, which caches the prompt for five minutes.
 
 ### ai& models
 
@@ -121,7 +172,7 @@ model := models.AIAndKimiK3{
 
 ### Streaming
 
-`router.Stream` takes the same request and calls the handler with each chunk of text as it arrives. It returns the full response when the stream ends. If a stream fails partway, the next key or model starts a new stream, and the handler has already received the chunks from the failed attempt.
+`router.Stream` takes the same request and calls the handler with each chunk of answer text as it arrives. It returns the full response when the stream ends. If a stream fails partway, the next key or model starts a new stream, and the handler has already received the chunks from the failed attempt.
 
 ```go
 res, err := router.Stream(ctx, req, func(chunk string) error {
@@ -173,7 +224,7 @@ req := request.Completion{
 }
 ```
 
-Images use the `ImageFile` field of the same models. OpenAI models take a data URL, Gemini models take raw base64 with its MIME type and Anthropic models take a map of media type to base64.
+Images use the `ImageFile` field of the same models. OpenAI models take a data URL and Gemini models take raw base64 with its MIME type. Anthropic models take a list of `models.AnthropicImage` values in `Images`, or a map of media type to base64 in `ImageFile`, which holds one image per media type. Images and PDFs can be sent together on every provider that accepts both.
 
 ### Structured output
 
@@ -195,7 +246,7 @@ model := models.GPT6Sol{
 }
 ```
 
-Anthropic and Gemini models take the schema object directly, without the `name` and `schema` wrapper.
+Add `"strict": true` next to `name` to have OpenAI enforce the schema exactly. A schema passed without the wrapper is sent under the name `output`. Anthropic and Gemini models take the schema object directly, without the `name` and `schema` wrapper.
 
 ### Calling a provider directly
 
