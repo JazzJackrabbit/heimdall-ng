@@ -33,5 +33,6 @@ test-vertexai:
 test-grok:
 	go test -v providers/grok_test.go
 
+# The same version as .github/workflows/golangci-lint.yml.
 golangci-lint:
-	golangci-lint run
+	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run
