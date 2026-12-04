@@ -698,9 +698,9 @@ func (r *vertexStreamResult) completion() (response.Completion, error) {
 }
 
 // vertexStopReason normalizes a Vertex finish reason. Reasons not listed are
-// a normal stop.
+// a normal stop, so the switch is not exhaustive.
 func vertexStopReason(reason genai.FinishReason) response.StopReason {
-	//exhaustive:ignore // the remaining reasons all map to a normal stop
+	//exhaustive:ignore
 	switch reason {
 	case genai.FinishReasonMaxTokens:
 		return response.StopReasonMaxTokens
